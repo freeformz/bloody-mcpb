@@ -1,5 +1,6 @@
-# Build bmcpb from the source of the ref this action is used at, so the ref is the version pin, and put it on PATH.
-# No release is downloaded. Runs on Linux x86-64 and ARM64 and on macOS ARM64 runners.
+# Download a bmcpb release binary, verify its SHA-256 and put it on PATH. Nothing is compiled. The version and digests
+# are pinned in scripts/action/setup.sh, so the ref this action is used at decides which release is used.
+# Runs on Linux x86-64 and ARM64 and on macOS ARM64 runners.
 #
 #   - uses: freeformz/bloody-mcpb@<commit SHA>
 #   - run: '"$MCPB" validate manifest.json'
@@ -7,7 +8,7 @@
 # With bundle-dir and output, it also packs one bundle and validates it. Relative paths start at the workspace.
 name: Set up bmcpb
 description: >-
-  Build the bmcpb MCP Bundle tool, set MCPB and PATH for later steps and optionally pack and validate one bundle.
+  Download the pinned bmcpb MCP Bundle tool, set MCPB and PATH for later steps and optionally pack and validate one bundle.
   Blood's cryptography is pre-alpha and unaudited: do not use bmcpb signatures for production or trust decisions.
 
 inputs:

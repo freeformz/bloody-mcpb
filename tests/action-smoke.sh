@@ -57,7 +57,8 @@ check() {
 	found=$(command -v bmcpb) || die "bmcpb is not on PATH"
 	[ "$found" -ef "$BMCPB_PATH" ] || die "PATH finds '$found', not the path output '$BMCPB_PATH'"
 
-	version=$(sh scripts/ci/version.sh)
+	# The action pins a released CLI, not the development version in package.blood.
+	version=$(sed -n 's/^release_version=//p' scripts/action/setup.sh)
 	[ "$BMCPB_VERSION" = "$version" ] || die "version output is '$BMCPB_VERSION', not '$version'"
 	reported=$("$MCPB" --version)
 	[ "$reported" = "bmcpb $version" ] || die "--version printed '$reported', not 'bmcpb $version'"

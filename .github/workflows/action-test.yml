@@ -17,8 +17,12 @@ concurrency:
 
 jobs:
   action:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     env:
       # Relative to the workspace. The spaces are deliberate.
       BUNDLE_DIR: action smoke/input bundle
@@ -28,6 +32,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check release guards without publishing
+        if: matrix.runner == 'ubuntu-24.04'
         run: bash tests/publish-mcpb.sh
       - name: Stage an example extension
         run: sh tests/action-smoke.sh stage
@@ -43,6 +48,9 @@ jobs:
           BMCPB_VERSION: ${{ steps.bmcpb.outputs.version }}
           BMCPB_BUNDLE: ${{ steps.bmcpb.outputs.bundle }}
         run: sh tests/action-smoke.sh check
+      - name: Test download failures, input guards and packing
+        if: matrix.runner == 'ubuntu-24.04'
+        run: BMCPB_TEST_BIN="$MCPB" bash tests/action.sh
       - name: Use MCPB in a later step
         env:
           BUNDLE: ${{ steps.bmcpb.outputs.bundle }}
@@ -50,6 +58,7 @@ jobs:
           "$MCPB" validate "$BUNDLE"
           "$MCPB" info "$BUNDLE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'ubuntu-24.04'
         with:
           name: bundles
           path: ${{ steps.bmcpb.outputs.bundle }}
