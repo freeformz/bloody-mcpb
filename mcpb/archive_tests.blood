@@ -1,0 +1,313 @@
+namespace mcpb
+
+priv const TEST_MANIFEST: str = """
+    {"manifest_version": "0.3", "name": "demo", "version": "1.0.0", "description": "d",
+     "author": {"name": "a"},
+     "server": {"type": "node", "entry_point": "server/index.js",
+                "mcp_config": {"command": "node", "args": ["server/index.js"]}}}
+    """
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent_of(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.write_text(path, text)?
+}
+
+priv fn put_extension(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file("$root/manifest.json", TEST_MANIFEST)?
+    put_file("$root/server/index.js", "console.log('hi')\n")?
+    put_file("$root/node_modules/dep/index.js", "module.exports = 1\n")?
+    put_file("$root/node_modules/.bin/dep", "#!/bin/sh\n")?
+    put_file("$root/.env", "SECRET=1\n")?
+    put_file("$root/.git/HEAD", "ref\n")?
+    put_file("$root/notes/draft.txt", "draft")?
+    put_file("$root/.mcpbignore", "notes/\n")?
+}
+
+priv fn entry_names(data: [u8]) -> Vec<str> fails { zip.Error } {
+    let archive = zip.Archive.from_bytes(data)?
+    let names: Vec<str> = [entry.path.clone() for entry in archive.entries()]
+    names
+}
+
+// A bundle with a valid manifest plus `paths`, each holding its own name; paths ending in "/" are empty.
+priv fn bundle_of(paths: Vec<str>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("manifest.json", std.bytes.of_str(TEST_MANIFEST).view_of(), .Deflated)?
+    for path in paths {
+        let body = if path.ends_with("/") { "" } else { path.clone() }
+        archive.put(path, std.bytes.of_str(body).view_of(), .Stored)?
+    }
+    archive.to_bytes()
+}
+
+priv fn refuses_unpack(data: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let failed = try {
+        unpack(data, "/dest")?
+        false
+    } catch {
+        Error { .. } => true,
+    }
+    failed && !std.sys.Fs.exists("/dest")?
+}
+
+priv fn refuses_pack(directory: str, reason: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = pack(directory)?
+        false
+    } catch {
+        Error { message } => message.contains(reason),
+    }
+}
+
+test "pack leaves out excluded files, and unpack restores the rest" {
+    provide { std.sys.MemFs } {
+        put_extension("/src")?
+        let data = pack("/src")?
+        assert entry_names(data.view_of())? == [
+            "manifest.json", "node_modules/dep/index.js", "server/index.js",
+        ]
+        assert pack("/src")? == data
+        let manifest = inspect(data.view_of())?
+        assert manifest.name == "demo"
+        assert manifest.version == "1.0.0"
+        unpack(data.view_of(), "/out/nested/demo")?
+        assert std.sys.Fs.read_text("/out/nested/demo/server/index.js")? == "console.log('hi')\n"
+        assert std.sys.Fs.read_text("/out/nested/demo/manifest.json")? == TEST_MANIFEST
+        assert !std.sys.Fs.exists("/out/nested/demo/.env")?
+        assert pack("/out/nested/demo")? == data
+        assert clean(data.view_of())? == data
+    }
+}
+
+test "pack needs a valid, included manifest" {
+    provide { std.sys.MemFs } {
+        put_file("/none/a.txt", "a")?
+        assert refuses_pack("/none", "no manifest.json")
+        assert refuses_pack("/none/a.txt", "not a directory")
+        assert refuses_pack("/absent", "not found")
+        put_file("/bad/manifest.json", "{")?
+        assert refuses_pack("/bad", "")
+        put_extension("/ignored")?
+        put_file("/ignored/.mcpbignore", "manifest.json\n")?
+        assert refuses_pack("/ignored", "no manifest.json")
+    }
+}
+
+test "pack refuses symbolic links unless they are excluded" {
+    provide { std.sys.MemFs } {
+        put_extension("/src")?
+        put_file("/outside/secret", "secret")?
+        std.sys.Fs.symlink("/outside", "/src/link")?
+        assert refuses_pack("/src", "symbolic link")
+        put_file("/src/.mcpbignore", "notes/\nlink\n")?
+        assert entry_names(pack("/src")?.view_of())?.len() == 3
+        std.sys.Fs.symlink("/outside/secret", "/src/server/leak")?
+        assert refuses_pack("/src", "symbolic link")
+    }
+}
+
+test "unpack only writes into a new directory" {
+    provide { std.sys.MemFs } {
+        put_file("/dest/keep", "mine")?
+        let data = bundle_of(["keep"])?
+        let failed = try {
+            unpack(data.view_of(), "/dest")?
+            false
+        } catch {
+            Error { .. } => true,
+        }
+        assert failed
+        assert std.sys.Fs.read_text("/dest/keep")? == "mine"
+        assert !std.sys.Fs.exists("/dest/manifest.json")?
+    }
+}
+
+test "unpack refuses unsafe or conflicting entry names and writes nothing" {
+    provide { std.sys.MemFs } {
+        for path in [
+            "../evil", "a/../../evil", "/etc/passwd", "a//b", "./a", "a/.", "a\\b", "C:/x", "bad\nname", "a/../b",
+        ] {
+            assert refuses_unpack(bundle_of([path.clone()])?.view_of())?
+        }
+        assert refuses_unpack(bundle_of(["a", "a/b"])?.view_of())?
+        assert refuses_unpack(bundle_of(["a/b", "a"])?.view_of())?
+        assert refuses_unpack(bundle_of(["a", "a/"])?.view_of())?
+    }
+}
+
+test "unpack refuses link entries, signed bundles and damaged data" {
+    provide { std.sys.MemFs } {
+        let archive = zip.Archive.new()
+        archive.put_entry(zip.Entry {
+            path: "link",
+            method: .Stored,
+            crc32: std.hash.crc32(std.bytes.of_str("/etc").view_of()),
+            uncompressed_size: 4,
+            raw_compressed: std.bytes.of_str("/etc"),
+            version_made_by: (3 << 8) | 20,
+            external_attrs: 0o120777 << 16,
+        })?
+        assert refuses_unpack(archive.to_bytes().view_of())?
+
+        let signed = bundle_of([])?
+        signed.append_copy(std.bytes.of_str("MCPB_SIG_V1xxxxMCPB_SIG_END"))
+        assert refuses_unpack(signed.view_of())?
+
+        assert refuses_unpack(std.bytes.of_str("not a zip").view_of())?
+
+        // A stored entry whose checksum is wrong is only found while extracting, after the directory exists.
+        let corrupt = zip.Archive.new()
+        corrupt.put("first", std.bytes.of_str("ok").view_of(), .Stored)?
+        corrupt.put_entry(zip.Entry {
+            path: "second",
+            method: .Stored,
+            crc32: 1,
+            uncompressed_size: 4,
+            raw_compressed: std.bytes.of_str("data"),
+        })?
+        assert refuses_unpack(corrupt.to_bytes().view_of())?
+    }
+}
+
+test "directory entries are unpacked and cleaning drops them with excluded files" {
+    provide { std.sys.MemFs } {
+        let data = bundle_of(["empty/", "lib/", "lib/a.js", "debug.log", "tmp/x", ".mcpbignore-not", "zz"])?
+        unpack(data.view_of(), "/dest")?
+        assert std.sys.Fs.read_text("/dest/lib/a.js")? == "lib/a.js"
+        assert std.sys.Fs.exists("/dest/empty")?
+
+        let archive = zip.Archive.from_bytes(data.view_of())?
+        archive.put(".mcpbignore", std.bytes.of_str("tmp/\n").view_of(), .Stored)?
+        let cleaned = clean(archive.to_bytes().view_of())?
+        assert entry_names(cleaned.view_of())? == [".mcpbignore-not", "lib/a.js", "manifest.json", "zz"]
+        assert clean(cleaned.view_of())? == cleaned
+    }
+}
+
+test "clean and inspect need a manifest" {
+    let archive = zip.Archive.new()
+    archive.put("a", std.bytes.of_str("a").view_of(), .Stored)?
+    let data = archive.to_bytes()
+    let clean_refused = try {
+        let _ = clean(data.view_of())?
+        false
+    } catch {
+        Error { .. } => true,
+    }
+    let inspect_refused = try {
+        let _ = inspect(data.view_of())?
+        false
+    } catch {
+        Error { .. } => true,
+    }
+    assert clean_refused && inspect_refused
+}
+
+test "executable bits survive packing, cleaning and unpacking on a real filesystem" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("mcpb")?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let source = temp.join("src")?
+        put_extension(source)?
+        let script = "$source/run.sh"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 0o755)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n").view_of())?
+
+        let data = pack(source)?
+        assert clean(data.view_of())? == data
+        let out = temp.join("out")?
+        unpack(data.view_of(), out)?
+        assert (std.sys.Fs.lstat("$out/run.sh")?.mode & 0o111) != 0
+        assert (std.sys.Fs.lstat("$out/manifest.json")?.mode & 0o111) == 0
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape) -> str {
+    let text = ""
+    for _ in 0..t.pick(40) {
+        let at = t.pick(5)
+        text.push("ab\n {"[at..at + 1].clone())
+    }
+    text
+}
+
+// Unpacking what was packed gives back the same files, and packing those gives the same bundle.
+test "property: pack and unpack are inverses" {
+    verify.property(seed: 21, trials: 60) { mut t =>
+        let ok = true
+        provide { std.sys.MemFs } {
+            try {
+                put_file("/src/manifest.json", TEST_MANIFEST)?
+                let paths: Vec<str> = []
+                let contents: Vec<str> = []
+                for i in 0..t.pick(6) {
+                    let path = "d${t.pick(3)}/f$i"
+                    let body = draw_bytes(mut t)
+                    put_file("/src/$path", body)?
+                    paths.push(path)
+                    contents.push(body)
+                }
+                let data = pack("/src")?
+                unpack(data.view_of(), "/out")?
+                for i in 0..paths.len() {
+                    if std.sys.Fs.read_text("/out/${paths[i]}")? != contents[i] { ok = false }
+                }
+                if pack("/out")? != data || clean(data.view_of())? != data { ok = false }
+            } catch {
+                Error { .. } | std.sys.IoError { .. } | std.Malformed { .. } => ok = false,
+            }
+        }
+        ok
+    }
+}
+
+// No damage to a bundle leaves a partial extraction behind.
+test "property: a damaged bundle extracts fully or not at all" {
+    verify.property(seed: 22, trials: 300) { mut t =>
+        let ok = true
+        provide { std.sys.MemFs } {
+            try {
+                let data = bundle_of(["a/b", "c"]) ?? []
+                for _ in 0..1 + t.pick(3) {
+                    let at = t.pick(data.len())
+                    data[at] = t.pick(256).to_u8()
+                }
+                if t.pick(4) == 0 { data.truncate(t.pick(data.len())) }
+                let extracted = try {
+                    unpack(data.view_of(), "/dest")?
+                    true
+                } catch {
+                    Error { .. } => false,
+                }
+                ok = extracted == std.sys.Fs.exists("/dest")?
+            } catch {
+                std.sys.IoError { .. } => ok = false,
+            }
+        }
+        ok
+    }
+}
+
+// Whatever an entry is called, extraction never writes outside the destination.
+test "property: hostile entry names stay inside the destination" {
+    verify.property(seed: 23, trials: 300) { mut t =>
+        let ok = true
+        provide { std.sys.MemFs } {
+            try {
+                let name = ""
+                for _ in 0..1 + t.pick(8) {
+                    let at = t.pick(6)
+                    name.push("./\\a: "[at..at + 1].clone())
+                }
+                std.sys.Fs.make_dir_all("/root/parent")?
+                let data = bundle_of([name]) ?? []
+                unpack(data.view_of(), "/root/parent/dest") ?? ()
+                ok = std.sys.Fs.list("/root")?.len() == 1 && std.sys.Fs.list("/root/parent")?.len() <= 1
+            } catch {
+                std.sys.IoError { .. } => ok = false,
+            }
+        }
+        ok
+    }
+}

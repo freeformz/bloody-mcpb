@@ -1,0 +1,135 @@
+namespace bmcpb
+
+/// The largest bundle file any command reads: the library's largest ZIP plus the largest signature trailer
+/// (a 1 MiB signature in its 27-byte frame).
+priv const MAX_INPUT_BYTES: u64 = mcpb.MAX_BUNDLE_BYTES + 1_048_576 + 27
+
+priv const MAX_PEM_BYTES: u64 = 1_048_576
+
+/// Reads the regular file at `path`, refusing devices, pipes and anything over `limit` bytes.
+priv fn read_bounded(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { mcpb.Error } {
+    try { std.sys.Fs.read_regular_bounded(path, limit)? } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Invalid => fail mcpb.Error { message: "cannot read $path: not a regular file of at most $limit bytes" }
+            _ => fail mcpb.Error { message: "cannot read $path: ${kind}" }
+        }
+    }
+}
+
+priv fn utf8(path: str, data: [u8]) -> str fails { mcpb.Error } {
+    try { std.text.from_utf8_slice(data)? } catch {
+        std.Malformed { .. } => fail mcpb.Error { message: "$path is not UTF-8 text" }
+    }
+}
+
+priv fn read_pem(path: str) -> str needs { std.sys.Fs } fails { mcpb.Error } {
+    let data = read_bounded(path, MAX_PEM_BYTES)?
+    utf8(path, data.view_of())?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { mcpb.Error } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, .. } => fail mcpb.Error { message: "cannot inspect $path: ${kind}" }
+    }
+}
+
+priv fn resolve(path: str) -> str needs { std.sys.Fs } fails { mcpb.Error } {
+    try { std.path.resolve(path)? } catch {
+        std.sys.IoError { kind, .. } => fail mcpb.Error { message: "cannot resolve $path: ${kind}" }
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } fails { mcpb.Error } {
+    let real = resolve(path)?
+    try {
+        std.sys.Fs.exists(real)? && std.sys.Fs.stat(real)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, .. } => fail mcpb.Error { message: "cannot inspect $path: ${kind}" }
+    }
+}
+
+priv fn is_inside(path: str, dir: str) -> bool needs { std.sys.Fs } fails { mcpb.Error } {
+    std.path.is_under_in(std.path.host_flavor(), resolve(path)?, resolve(dir)?)
+}
+
+/// The last component of `dir` once resolved, so `.` names the working directory.
+priv fn directory_name(dir: str) -> str needs { std.sys.Fs } fails { mcpb.Error } {
+    let real = resolve(dir)?
+    let .Some(name) = std.path.file_name_view_in(std.path.host_flavor(), real) else {
+        fail mcpb.Error { message: "cannot derive a name from $dir; give one explicitly" }
+    }
+    name.to_owned()
+}
+
+/// `dist/tool.mcpb` unpacks into `tool` in the working directory.
+priv fn bundle_stem(bundle: str) -> str fails { mcpb.Error } {
+    let refusal = mcpb.Error { message: "cannot derive a directory from $bundle; pass DIR" }
+    let .Some(name) = std.path.file_name_view_in(std.path.host_flavor(), bundle) else { fail refusal }
+    if name.len() <= 5 || !name.ends_with(".mcpb") { fail refusal }
+    let stem = name[0..name.len() - 5].clone()
+    if stem == "." || stem == ".." { fail refusal }
+    stem
+}
+
+priv fn make_directory(dir: str) needs { std.sys.Fs } fails { mcpb.Error } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail mcpb.Error { message: "cannot create $dir: ${kind}" }
+    }
+}
+
+/// Fails early when `path` is taken, before any work; [[write_output]] still decides atomically.
+priv fn ensure_writable(path: str, force: bool) needs { std.sys.Fs } fails { mcpb.Error } {
+    if !force && exists(path)? { fail already_exists(path) }
+}
+
+priv fn already_exists(path: str) -> mcpb.Error {
+    mcpb.Error { message: "$path already exists (use --force to replace it)" }
+}
+
+/// Writes a command's output. Without `force` the file is created exclusively, so nothing is ever replaced or
+/// followed through a link, and a failed write leaves nothing behind. With `force` it is replaced atomically.
+priv fn write_output(path: str, data: [u8], force: bool) needs { std.sys.Fs } fails { mcpb.Error } {
+    try {
+        if force { std.sys.Fs.write_atomic(path, data)? } else { write_new(path, data)? }
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .Exists => fail already_exists(path)
+            _ => fail mcpb.Error { message: "cannot write $path: ${kind}" }
+        }
+    }
+}
+
+priv fn write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    try { std.sys.Fs.write_all(fd, data)? } catch {
+        error => {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(path)?
+            fail error
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn looks_like_zip(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 'P' && data[1] == 'K'
+}
+
+priv fn or_dash(text: str) -> str {
+    if text.is_empty() { "-" } else { text.clone() }
+}
+
+/// Replaces control and text-direction characters with `?`, so names taken from a bundle or a path cannot
+/// drive the terminal or forge extra lines of output.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() {
+        if is_unsafe(c) { out.push("?") } else { std.text.push_char(mut out, std.text.Char(c)) }
+    }
+    out
+}
+
+priv fn is_unsafe(c: u32) -> bool {
+    c < 32 || (c >= 127 && c < 160) || (c >= 0x200E && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E)
+        || (c >= 0x2066 && c <= 0x2069)
+}

@@ -1,0 +1,83 @@
+/// MCPB bundle signatures: a detached CMS signature appended to a bundle in the trailer
+/// `"MCPB_SIG_V1" | u32 little-endian length | CMS DER | "MCPB_SIG_END"`, the format of the
+/// `mcpb` reference tool. The signature covers every byte before the header.
+///
+/// Verification proves integrity only: that the bundle matches what the holder of the embedded
+/// certificate's key signed. It says nothing about who that is. The certificate chain, validity
+/// period, key usage and revocation are NOT checked.
+///
+/// Early pre-alpha, unaudited cryptography (`std.crypto` and `tls`): not for production.
+namespace mcpb
+
+priv const SIGNATURE_HEADER: str = "MCPB_SIG_V1"
+priv const SIGNATURE_FOOTER: str = "MCPB_SIG_END"
+/// Largest CMS signature accepted or produced, which bounds the search for the trailer header.
+priv const SIGNATURE_MAX_LEN: u64 = 1048576
+
+/// The length of the signed content: `data.len` when `data` has no signature trailer.
+///
+/// Only a trailer that ends `data` counts. Fails when `data` ends with the footer but no header
+/// with a consistent length precedes it, so that a damaged trailer is never treated as content.
+pub fn unsigned_size(data: [u8]) -> u64 fails { Error } {
+    let footer_len = SIGNATURE_FOOTER.len()
+    if data.len < footer_len || !std.bytes.eq(data[data.len - footer_len..data.len], SIGNATURE_FOOTER) {
+        return data.len
+    }
+    let header_len = SIGNATURE_HEADER.len()
+    let prefix = header_len + 4
+    let end = data.len - footer_len
+    if end >= prefix {
+        let pos = end - prefix
+        let lowest = if pos > SIGNATURE_MAX_LEN { pos - SIGNATURE_MAX_LEN } else { 0 }
+        loop {
+            if std.bytes.eq(data[pos..pos + header_len], SIGNATURE_HEADER)
+                && std.bytes.load_u32_le(data, pos + header_len).to_u64() == end - pos - prefix {
+                return pos
+            }
+            if pos == lowest { break }
+            pos -= 1
+        }
+    }
+    fail Error { message: "malformed signature trailer" }
+}
+
+/// Returns `data` followed by a signature trailer made with the first certificate of `cert_pem`
+/// and its private key. Further certificates (intermediates, at most 8 in all) are embedded.
+///
+/// `key_pem` is one unencrypted PKCS#8, SEC1 or PKCS#1 block holding an RSA (2048 to 4096 bit,
+/// signed with RSA-PSS and SHA-256) or ECDSA P-256 / P-384 key. Signatures are deterministic and
+/// carry no signing time. Fails if `data` already has a signature.
+///
+/// The `mcpb` reference tool (2.1.2) cannot verify ECDSA or RSA-PSS signatures; OpenSSL can.
+/// Early pre-alpha, unaudited cryptography: not for production.
+pub fn sign(data: [u8], cert_pem: str, key_pem: str) -> Vec<u8> fails { Error } {
+    if unsigned_size(data)? != data.len { fail Error { message: "bundle is already signed" } }
+    let signature = cms_sign(data, cert_pem, key_pem)?
+    if signature.len() > SIGNATURE_MAX_LEN { fail Error { message: "signature is too large" } }
+    signature_frame(data, signature.view_of())
+}
+
+/// Appends the trailer holding `signature` to `content`.
+priv fn signature_frame(content: [u8], signature: [u8]) -> Vec<u8> requires signature.len <= SIGNATURE_MAX_LEN {
+    let out = std.bytes.Bytes.with_capacity(content.len + signature.len + 27)
+    out.push_bytes(content)
+    out.push_str(SIGNATURE_HEADER)
+    out.push_u32_le(signature.len.to_u32())
+    out.push_bytes(signature)
+    out.push_str(SIGNATURE_FOOTER)
+    out.into_vec()
+}
+
+/// Verifies the signature of a signed bundle and returns the lowercase hex SHA-256 fingerprint of
+/// the signer certificate's DER. Fails when `data` is unsigned or the signature is not valid.
+///
+/// Success means INTEGRITY ONLY, never trust: anyone can sign a bundle with a self-made
+/// certificate. Compare the fingerprint with one you already trust. Accepts one signer using
+/// RSA PKCS#1 v1.5, RSA-PSS or ECDSA P-256 / P-384, with SHA-256, SHA-384 or SHA-512.
+/// Early pre-alpha, unaudited cryptography: not for production.
+pub fn verify_signature(data: [u8]) -> str fails { Error } {
+    let size = unsigned_size(data)?
+    if size == data.len { fail Error { message: "bundle is not signed" } }
+    let start = size + SIGNATURE_HEADER.len() + 4
+    cms_verify(data[start..data.len - SIGNATURE_FOOTER.len()], data[0..size])?
+}

@@ -1,0 +1,81 @@
+# Bundle archives
+
+An `.mcpb` bundle is a ZIP file with a `manifest.json` at its root. The `mcpb` namespace reads and writes unsigned
+bundles. Behaviour follows the reference tool, [modelcontextprotocol/mcpb](https://github.com/modelcontextprotocol/mcpb)
+v2.1.2, except where noted below.
+
+## Functions
+
+```blood
+pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error }
+pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error }
+pub fn clean(data: [u8]) -> Vec<u8> fails { Error }
+pub fn inspect(data: [u8]) -> Manifest fails { Error }
+```
+
+- `pack` validates `manifest.json` (the exact bytes it packs) and the icon, and returns the bundle bytes. Writing
+  them to a file is the caller's job.
+- `unpack` extracts into a directory that must not exist yet, creating missing parents. It does not require a
+  manifest.
+- `clean` validates the manifest and the icon, then repacks without excluded files and directory entries. The bundle's own
+  `.mcpbignore`, if it carries one, applies too.
+- `inspect` returns the validated manifest without extracting anything.
+
+None of them accept a signed bundle: remove the signature block first.
+
+## Exclusions
+
+`Ignore` implements the gitignore-style matching used by `.mcpbignore`:
+
+```blood
+let ignore = mcpb.Ignore.defaults()
+ignore.add("notes/\n!keep.log")
+ignore.excludes_file("notes/todo.txt") // true: the file or one of its directories is excluded
+ignore.excludes("notes", true)         // true: this entry itself, `true` meaning it is a directory
+```
+
+The defaults drop version control data, `.env*`, logs, source maps, lock files, editor and tool configuration,
+TypeScript declarations, earlier `.mcpb` files and `node_modules/.bin` and `.cache`. Other `node_modules` files are
+kept, so install production dependencies only before packing. As in the reference tool, matching ignores ASCII
+case.
+
+## Icon
+
+When the manifest has an `icon` that is not an `http://` or `https://` URL, `pack` and `clean` require a relative
+path, without `${__dirname}`, to a PNG file (checked by its signature). Unlike the reference tool, which looks in the
+source directory, the file must also be part of the bundle: an excluded icon is an error. The `icons` list is not
+checked, as in the reference tool.
+
+## Archive form
+
+`pack` and `clean` write file entries only, sorted by path, with `/` separators, UTF-8 names, Unix permission bits
+and a fixed 1980 timestamp. The same input therefore gives byte-identical output. Files are deflated at level 9, or
+stored when that is not smaller.
+
+## Safety
+
+- Entry paths must be relative and normalized: no `..`, `.`, empty segments, backslashes or control characters.
+- So that a bundle extracts the same way on Windows, paths with a colon, names ending in a dot or space, and
+  reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`, `LPT0`-`LPT9` and the
+  superscript `¹²³` forms, in any case and with any extension) are refused on every platform, by `pack` too.
+  Entry names always use `/`; filesystem paths use the host's separators.
+- Link and special-file entries, and paths used as both a file and a directory, are refused.
+- All of this is checked before `unpack` writes anything. Files are created exclusively, and the destination is
+  removed again if extraction fails, for example on a checksum mismatch.
+- `pack` refuses symbolic links, special files and non-UTF-8 names that are not excluded. The reference tool
+  follows links.
+- Limits: 65,536 entries, 256 MiB per file, 512 MiB of contents, 512 MiB per bundle, 1,024-byte paths, 255-byte
+  names and 1 MiB for `manifest.json` and `.mcpbignore`. The whole bundle is held in memory.
+
+## Limitations
+
+- Signatures are neither created nor verified.
+- `clean` does not rewrite `manifest.json` or prune development dependencies from `node_modules`.
+- Neither `pack` nor `clean` checks that the entry point or other files the manifest names, apart from `icon`, are
+  present.
+- Empty directories are not packed, though `unpack` creates directory entries made by other tools.
+- The characters `<>"|?*`, which Windows also forbids in names, are not rejected: extracting such a name there
+  fails.
+- Windows behaviour has not been tested on Windows.
+- Permission bits are not available from in-memory filesystem layers, where files get `0644`.
+- Another process changing the source or destination tree during `pack` or `unpack` is not defended against.

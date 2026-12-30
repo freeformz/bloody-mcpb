@@ -1,0 +1,458 @@
+// The rules of the manifest specification, one method per object of the schema. `minor` selects the version.
+namespace mcpb
+
+/// At most this many problems are reported.
+priv const MANIFEST_MAX_PROBLEMS: u64 = 32
+
+/// Fails with every problem the schema of version "0.$minor" has with the manifest `root`.
+priv fn manifest_check(root: std.json.DocNode, minor: u64) fails { Error } {
+    let check = ManifestCheck { minor }
+    check.root(root)
+    check.finish()?
+}
+
+/// Collects the problems of one manifest.
+priv struct ManifestCheck {
+    /// Minor number of the manifest version: 3 for "0.3".
+    minor: u64,
+    problems: Vec<str> = [],
+}
+
+fn ManifestCheck.report(mut c: ManifestCheck, path: str, problem: str) {
+    if c.problems.len() < MANIFEST_MAX_PROBLEMS { c.problems.push("$path: $problem") }
+}
+
+fn ManifestCheck.finish(c: ManifestCheck) fails { Error } {
+    if !c.problems.is_empty() { fail Error { message: std.text.join(c.problems, "\n") } }
+}
+
+/// Longer keys are cut short in messages, which also bounds the work of building paths.
+priv const MANIFEST_MAX_KEY: u64 = 64
+
+/// The path of member `key` of the object at `path`. Keys that could confuse a reader or a terminal are quoted.
+priv fn manifest_path(path: str, key: str) -> str {
+    let shown = key.clone()
+    if key.len() > MANIFEST_MAX_KEY { shown = "${key[0..key.floor_char_boundary(MANIFEST_MAX_KEY)]}..." }
+    let plain = !shown.is_empty()
+    for i in 0..shown.len() {
+        let b = shown.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '$' || b == '.') { plain = false }
+    }
+    if !plain {
+        let out = std.bytes.Bytes.new()
+        std.json.push_str_with(mut out, shown, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+        let quoted = out.to_str() catch { std.Malformed { .. } => "\"?\"" }
+        return "$path[$quoted]"
+    }
+    if path.is_empty() { shown } else { "$path.$shown" }
+}
+
+/// The path of the first key repeated within an object of `value`, relative to `value`.
+priv fn manifest_duplicate(value: std.json.DocNode) -> Option<str> {
+    if value.is_array() {
+        let it = value.elems()
+        loop (i: u64 = 0) {
+            let .Some(item) = it.next(value) else { break }
+            if manifest_duplicate(item) is .Some(rest) { return .Some(manifest_below("[$i]", rest)) }
+            continue(i + 1)
+        }
+    }
+    if !value.is_object() { return .None }
+    let keys: Vec<str> = []
+    let it = value.fields()
+    while it.next(value) is .Some(f) {
+        let key = f.key_str()
+        if manifest_duplicate(f.value) is .Some(rest) { return .Some(manifest_below(manifest_path("", key), rest)) }
+        keys.push(move key)
+    }
+    // Sorting rather than hashing: the keys are untrusted.
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i - 1] == keys[i] { return .Some(manifest_path("", keys[i])) }
+    }
+    .None
+}
+
+priv fn manifest_below(head: str, rest: str) -> str {
+    if rest.starts_with("[") { "$head$rest" } else { "$head.$rest" }
+}
+
+// Values
+
+fn ManifestCheck.object(mut c: ManifestCheck, value: std.json.DocNode, path: str) -> bool {
+    if !value.is_object() { c.report(path, "expected an object") }
+    value.is_object()
+}
+
+fn ManifestCheck.array(mut c: ManifestCheck, value: std.json.DocNode, path: str) -> bool {
+    if !value.is_array() { c.report(path, "expected an array") }
+    value.is_array()
+}
+
+fn ManifestCheck.required(mut c: ManifestCheck, object: std.json.DocNode, path: str, keys: [str]) {
+    for key in keys {
+        if object.get(key).is_none() { c.report(manifest_path(path, key), "required field is missing") }
+    }
+}
+
+fn ManifestCheck.unknown(mut c: ManifestCheck, path: str) {
+    c.report(path, "unknown field for manifest version 0.${c.minor}")
+}
+
+fn ManifestCheck.string(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    if !value.is_str() { c.report(path, "expected a string") }
+}
+
+fn ManifestCheck.boolean(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    if !value.is_bool() { c.report(path, "expected a boolean") }
+}
+
+/// Numbers too large for a finite `f64` are refused.
+fn ManifestCheck.number(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    if value.as_f64().is_none() { c.report(path, "expected a finite number") }
+}
+
+/// A string that satisfies `valid`.
+fn ManifestCheck.formatted(
+    mut c: ManifestCheck,
+    value: std.json.DocNode,
+    path: str,
+    expected: str,
+    valid: str -> bool,
+) {
+    let ok = match value.as_str() { .Some(s) => valid(s), .None => false }
+    if !ok { c.report(path, "expected $expected") }
+}
+
+fn ManifestCheck.url(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    c.formatted(value, path, "an absolute URL", { s => manifest_is_url(s) })
+}
+
+fn ManifestCheck.strings(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    if !c.array(value, path) { return }
+    let it = value.elems()
+    loop (i: u64 = 0) {
+        let .Some(item) = it.next(value) else { break }
+        c.string(item, "$path[$i]")
+        continue(i + 1)
+    }
+}
+
+fn ManifestCheck.string_map(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    if !c.object(value, path) { return }
+    let it = value.fields()
+    while it.next(value) is .Some(f) { c.string(f.value, manifest_path(path, f.key_str())) }
+}
+
+// Objects
+
+fn ManifestCheck.root(mut c: ManifestCheck, root: std.json.DocNode) {
+    c.required(root, "", ["name", "version", "description", "author", "server"])
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        let value = f.value
+        let path = manifest_path("", key)
+        match key {
+            "manifest_version" | "dxt_version" => {
+                let expected = "0.${c.minor}"
+                if (value.as_str() ?? "") != expected { c.report(path, "expected \"$expected\"") }
+            }
+            r"$schema" | "name" | "display_name" | "version" => c.string(value, path),
+            "description" | "long_description" | "icon" | "license" => c.string(value, path),
+            "homepage" | "documentation" | "support" => c.url(value, path),
+            "tools_generated" | "prompts_generated" => c.boolean(value, path),
+            "screenshots" | "keywords" => c.strings(value, path),
+            "author" => c.author(value),
+            "repository" => c.repository(value),
+            "server" => c.server(value),
+            "tools" => c.tools(value),
+            "prompts" => c.prompts(value),
+            "compatibility" => c.compatibility(value),
+            "user_config" => c.user_config(value),
+            "privacy_policies" if c.minor >= 2 => c.privacy_policies(value),
+            "icons" if c.minor >= 3 => c.icons(value),
+            "localization" if c.minor >= 3 => c.localization(value),
+            "_meta" if c.minor >= 3 => c.meta(value),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+fn ManifestCheck.author(mut c: ManifestCheck, author: std.json.DocNode) {
+    if !c.object(author, "author") { return }
+    c.required(author, "author", ["name"])
+    let it = author.fields()
+    while it.next(author) is .Some(f) {
+        let key = f.key_str()
+        let path = manifest_path("author", key)
+        match key {
+            "name" => c.string(f.value, path),
+            "email" => c.formatted(f.value, path, "an email address", { s => manifest_is_email(s) }),
+            "url" => c.url(f.value, path),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+fn ManifestCheck.repository(mut c: ManifestCheck, repository: std.json.DocNode) {
+    if !c.object(repository, "repository") { return }
+    c.required(repository, "repository", ["type", "url"])
+    let it = repository.fields()
+    while it.next(repository) is .Some(f) {
+        let key = f.key_str()
+        let path = manifest_path("repository", key)
+        match key {
+            "type" => c.string(f.value, path),
+            "url" => c.url(f.value, path),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+fn ManifestCheck.server(mut c: ManifestCheck, server: std.json.DocNode) {
+    if !c.object(server, "server") { return }
+    // Also for uv, whatever the specification's prose says: the reference schema requires `mcp_config`.
+    c.required(server, "server", ["type", "entry_point", "mcp_config"])
+    let it = server.fields()
+    while it.next(server) is .Some(f) {
+        let key = f.key_str()
+        let path = manifest_path("server", key)
+        match key {
+            "type" => match f.value.as_str() ?? "" {
+                "node" | "python" | "binary" => {}
+                "uv" if c.minor >= 4 => {}
+                _ => {
+                    let uv = if c.minor >= 4 { ", \"uv\"" } else { "" }
+                    c.report(path, "expected one of \"node\", \"python\", \"binary\"$uv")
+                }
+            },
+            "entry_point" => c.string(f.value, path),
+            "mcp_config" => c.mcp_config(f.value),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+fn ManifestCheck.mcp_config(mut c: ManifestCheck, config: std.json.DocNode) {
+    let path = "server.mcp_config"
+    if !c.object(config, path) { return }
+    c.required(config, path, ["command"])
+    let it = config.fields()
+    while it.next(config) is .Some(f) {
+        let key = f.key_str()
+        if key == "platform_overrides" {
+            c.platform_overrides(f.value)
+        } else {
+            c.launch_field(key, f.value, path)
+        }
+    }
+}
+
+/// One of the fields `mcp_config` and its platform overrides share.
+fn ManifestCheck.launch_field(mut c: ManifestCheck, key: str, value: std.json.DocNode, parent: str) {
+    let path = manifest_path(parent, key)
+    match key {
+        "command" => c.string(value, path),
+        "args" => c.strings(value, path),
+        "env" => c.string_map(value, path),
+        _ => c.unknown(path),
+    }
+}
+
+fn ManifestCheck.platform_overrides(mut c: ManifestCheck, overrides: std.json.DocNode) {
+    let path = "server.mcp_config.platform_overrides"
+    if !c.object(overrides, path) { return }
+    let platforms = overrides.fields()
+    while platforms.next(overrides) is .Some(platform) {
+        let entry_path = manifest_path(path, platform.key_str())
+        let entry = platform.value
+        if !c.object(entry, entry_path) { continue }
+        let it = entry.fields()
+        while it.next(entry) is .Some(f) { c.launch_field(f.key_str(), f.value, entry_path) }
+    }
+}
+
+fn ManifestCheck.tools(mut c: ManifestCheck, tools: std.json.DocNode) {
+    if !c.array(tools, "tools") { return }
+    let items = tools.elems()
+    loop (i: u64 = 0) {
+        let .Some(tool) = items.next(tools) else { break }
+        let path = "tools[$i]"
+        if c.object(tool, path) {
+            c.required(tool, path, ["name"])
+            let it = tool.fields()
+            while it.next(tool) is .Some(f) {
+                let key = f.key_str()
+                let field = manifest_path(path, key)
+                match key {
+                    "name" | "description" => c.string(f.value, field),
+                    _ => c.unknown(field),
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn ManifestCheck.prompts(mut c: ManifestCheck, prompts: std.json.DocNode) {
+    if !c.array(prompts, "prompts") { return }
+    let items = prompts.elems()
+    loop (i: u64 = 0) {
+        let .Some(prompt) = items.next(prompts) else { break }
+        let path = "prompts[$i]"
+        if c.object(prompt, path) {
+            c.required(prompt, path, ["name", "text"])
+            let it = prompt.fields()
+            while it.next(prompt) is .Some(f) {
+                let key = f.key_str()
+                let field = manifest_path(path, key)
+                match key {
+                    "name" | "description" | "text" => c.string(f.value, field),
+                    "arguments" => c.strings(f.value, field),
+                    _ => c.unknown(field),
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn ManifestCheck.privacy_policies(mut c: ManifestCheck, urls: std.json.DocNode) {
+    if !c.array(urls, "privacy_policies") { return }
+    let it = urls.elems()
+    loop (i: u64 = 0) {
+        let .Some(url) = it.next(urls) else { break }
+        c.url(url, "privacy_policies[$i]")
+        continue(i + 1)
+    }
+}
+
+fn ManifestCheck.compatibility(mut c: ManifestCheck, compatibility: std.json.DocNode) {
+    if !c.object(compatibility, "compatibility") { return }
+    let it = compatibility.fields()
+    while it.next(compatibility) is .Some(f) {
+        let key = f.key_str()
+        let path = manifest_path("compatibility", key)
+        match key {
+            "claude_desktop" => c.string(f.value, path),
+            "platforms" => c.platforms(f.value),
+            "runtimes" => c.runtimes(f.value),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+fn ManifestCheck.platforms(mut c: ManifestCheck, platforms: std.json.DocNode) {
+    let path = "compatibility.platforms"
+    if !c.array(platforms, path) { return }
+    let it = platforms.elems()
+    loop (i: u64 = 0) {
+        let .Some(platform) = it.next(platforms) else { break }
+        c.formatted(platform, "$path[$i]", "\"darwin\", \"win32\" or \"linux\"", { s =>
+            s == "darwin" || s == "win32" || s == "linux"
+        })
+        continue(i + 1)
+    }
+}
+
+fn ManifestCheck.runtimes(mut c: ManifestCheck, runtimes: std.json.DocNode) {
+    if !c.object(runtimes, "compatibility.runtimes") { return }
+    let it = runtimes.fields()
+    while it.next(runtimes) is .Some(f) {
+        let key = f.key_str()
+        let path = manifest_path("compatibility.runtimes", key)
+        match key {
+            "python" | "node" => c.string(f.value, path),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+fn ManifestCheck.user_config(mut c: ManifestCheck, config: std.json.DocNode) {
+    if !c.object(config, "user_config") { return }
+    let options = config.fields()
+    while options.next(config) is .Some(option) {
+        c.user_option(option.value, manifest_path("user_config", option.key_str()))
+    }
+}
+
+fn ManifestCheck.user_option(mut c: ManifestCheck, option: std.json.DocNode, path: str) {
+    if !c.object(option, path) { return }
+    c.required(option, path, ["type", "title", "description"])
+    let it = option.fields()
+    while it.next(option) is .Some(f) {
+        let key = f.key_str()
+        let value = f.value
+        let field = manifest_path(path, key)
+        match key {
+            "type" => c.formatted(value, field, "\"string\", \"number\", \"boolean\", \"directory\" or \"file\"", { s =>
+                s == "string" || s == "number" || s == "boolean" || s == "directory" || s == "file"
+            }),
+            "title" | "description" => c.string(value, field),
+            "required" | "multiple" | "sensitive" => c.boolean(value, field),
+            "min" | "max" => c.number(value, field),
+            "default" => c.default_value(value, field),
+            _ => c.unknown(field),
+        }
+    }
+}
+
+/// A string, finite number, boolean or array of strings.
+fn ManifestCheck.default_value(mut c: ManifestCheck, value: std.json.DocNode, path: str) {
+    if value.is_array() {
+        c.strings(value, path)
+    } else if !(value.is_str() || value.is_bool() || value.as_f64().is_some()) {
+        c.report(path, "expected a string, number, boolean or array of strings")
+    }
+}
+
+fn ManifestCheck.icons(mut c: ManifestCheck, icons: std.json.DocNode) {
+    if !c.array(icons, "icons") { return }
+    let items = icons.elems()
+    loop (i: u64 = 0) {
+        let .Some(icon) = items.next(icons) else { break }
+        let path = "icons[$i]"
+        if c.object(icon, path) {
+            c.required(icon, path, ["src", "size"])
+            let it = icon.fields()
+            while it.next(icon) is .Some(f) {
+                let key = f.key_str()
+                let field = manifest_path(path, key)
+                match key {
+                    "src" => c.string(f.value, field),
+                    "size" => c.formatted(f.value, field, "WIDTHxHEIGHT, such as 16x16", { s => manifest_is_size(s) }),
+                    "theme" => c.formatted(f.value, field, "a non-empty string", { s => !s.is_empty() }),
+                    _ => c.unknown(field),
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn ManifestCheck.localization(mut c: ManifestCheck, localization: std.json.DocNode) {
+    if !c.object(localization, "localization") { return }
+    c.required(localization, "localization", ["resources", "default_locale"])
+    let it = localization.fields()
+    while it.next(localization) is .Some(f) {
+        let key = f.key_str()
+        let path = manifest_path("localization", key)
+        match key {
+            "resources" => c.formatted(f.value, path, r"a path containing ${locale}", { s =>
+                std.text.lower(s).contains(r"${locale}")
+            }),
+            "default_locale" => c.formatted(f.value, path, "a BCP 47 locale, such as en-US", { s =>
+                manifest_is_locale(s)
+            }),
+            _ => c.unknown(path),
+        }
+    }
+}
+
+/// `_meta` maps namespaces to objects with arbitrary members.
+fn ManifestCheck.meta(mut c: ManifestCheck, meta: std.json.DocNode) {
+    if !c.object(meta, "_meta") { return }
+    let it = meta.fields()
+    while it.next(meta) is .Some(f) { let _ = c.object(f.value, manifest_path("_meta", f.key_str())) }
+}

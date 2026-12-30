@@ -1,0 +1,182 @@
+namespace mcpb
+
+priv fn fixture(encoded: str) -> Vec<u8> {
+    try { std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => [] }
+}
+
+/// The fingerprint on success, otherwise `error: <message>`.
+priv fn verdict(data: [u8]) -> str {
+    try { verify_signature(data)? } catch { Error { message } => "error: $message" }
+}
+
+/// The signing failure message, or `signed`.
+priv fn refusal(data: [u8], cert_pem: str, key_pem: str) -> str {
+    try {
+        let _ = sign(data, cert_pem, key_pem)?
+        "signed"
+    } catch { Error { message } => message }
+}
+
+/// `der` framed as the signature of the fixture content.
+priv fn framed(der: str) -> Vec<u8> {
+    signature_frame(fixture(FIXTURE_CONTENT).view_of(), fixture(der).view_of())
+}
+
+test "an unsigned bundle is all content and does not verify" {
+    let content = fixture(FIXTURE_CONTENT)
+    assert content.len() > 0
+    assert unsigned_size(content.view_of())? == content.len()
+    assert unsigned_size([])? == 0
+    assert verdict(content.view_of()) == "error: bundle is not signed"
+}
+
+test "a signature made by the reference tool verifies" {
+    let content = fixture(FIXTURE_CONTENT)
+    let signed = fixture(FIXTURE_UPSTREAM)
+    let size = unsigned_size(signed.view_of())?
+    assert size == content.len()
+    assert std.bytes.eq(signed.view_of()[0..size], content.view_of())
+    assert verdict(signed.view_of()) == FIXTURE_RSA_FINGERPRINT
+}
+
+test "OpenSSL signatures verify: RSA PKCS#1 v1.5, RSA-PSS SHA-512, ECDSA P-256 and P-384" {
+    assert verdict(framed(FIXTURE_OPENSSL_RSA).view_of()) == FIXTURE_RSA_FINGERPRINT
+    assert verdict(framed(FIXTURE_OPENSSL_PSS).view_of()) == FIXTURE_RSA_FINGERPRINT
+    assert verdict(framed(FIXTURE_OPENSSL_P256).view_of()) == FIXTURE_P256_FINGERPRINT
+    assert verdict(framed(FIXTURE_OPENSSL_P384).view_of()) == FIXTURE_P384_FINGERPRINT
+}
+
+test "signing round trips with RSA, P-256 and P-384 keys and is deterministic" {
+    let content = fixture(FIXTURE_CONTENT)
+    let rsa = sign(content.view_of(), FIXTURE_RSA_CERT, FIXTURE_RSA_KEY)?
+    assert unsigned_size(rsa.view_of())? == content.len()
+    assert verdict(rsa.view_of()) == FIXTURE_RSA_FINGERPRINT
+    assert rsa == sign(content.view_of(), FIXTURE_RSA_CERT, FIXTURE_RSA_KEY)?
+
+    let p256 = sign(content.view_of(), FIXTURE_P256_CERT, FIXTURE_P256_KEY)?
+    assert verdict(p256.view_of()) == FIXTURE_P256_FINGERPRINT
+    assert p256 == sign(content.view_of(), FIXTURE_P256_CERT, FIXTURE_P256_KEY)?
+
+    let p384 = sign(content.view_of(), FIXTURE_P384_CERT, FIXTURE_P384_KEY)?
+    assert verdict(p384.view_of()) == FIXTURE_P384_FINGERPRINT
+}
+
+test "intermediate certificates are embedded and the signer is identified among them" {
+    let content = fixture(FIXTURE_CONTENT)
+    let chain = FIXTURE_LEAF_CERT.clone()
+    chain.push(FIXTURE_CA_CERT)
+    let signed = sign(content.view_of(), chain, FIXTURE_LEAF_KEY)?
+    assert verdict(signed.view_of()) == FIXTURE_LEAF_FINGERPRINT
+    let alone = sign(content.view_of(), FIXTURE_LEAF_CERT, FIXTURE_LEAF_KEY)?
+    assert signed.len() > alone.len()
+}
+
+test "signing refuses bad or mismatched credentials and signed bundles" {
+    let content = fixture(FIXTURE_CONTENT)
+    let data = content.view_of()
+    assert refusal(data, FIXTURE_RSA_CERT, FIXTURE_P256_KEY) == "private key does not match the signer certificate"
+    assert refusal(data, FIXTURE_P256_CERT, FIXTURE_LEAF_KEY) == "private key does not match the signer certificate"
+    let unsupported = refusal(data, FIXTURE_ED_CERT, FIXTURE_ED_KEY)
+    assert unsupported == "unsupported signing key: use RSA, ECDSA P-256 or ECDSA P-384"
+    assert refusal(data, "", FIXTURE_P256_KEY).starts_with("invalid certificate PEM")
+    assert refusal(data, FIXTURE_P256_KEY, FIXTURE_P256_KEY).starts_with("invalid certificate PEM")
+    assert refusal(data, FIXTURE_P256_CERT, "not a key").starts_with("invalid private key PEM")
+    let signed = fixture(FIXTURE_UPSTREAM)
+    assert refusal(signed.view_of(), FIXTURE_P256_CERT, FIXTURE_P256_KEY) == "bundle is already signed"
+}
+
+test "signatures outside the supported CMS subset are refused" {
+    assert verdict(framed(FIXTURE_ATTACHED).view_of()) == "error: signature is not detached"
+    assert verdict(framed(FIXTURE_TWO_SIGNERS).view_of()) == "error: signature has more than one signer"
+    assert verdict(framed(FIXTURE_NO_ATTRIBUTES).view_of()) == "error: signature has no signed attributes"
+    assert verdict(framed(FIXTURE_KEY_ID).view_of()) == "error: signer must be identified by issuer and serial number"
+    let missing = verdict(framed(FIXTURE_NO_CERTIFICATES).view_of())
+    assert missing == "error: signer certificate is not included in the signature"
+    assert verdict(framed(FIXTURE_SHA1).view_of()).starts_with("error: unsupported digest algorithm")
+}
+
+test "damaged trailers are refused and bytes after the footer are not a signature" {
+    assert verdict("MCPB_SIG_END") == "error: malformed signature trailer"
+    assert verdict("zipMCPB_SIG_V1\u{4}\u{0}\u{0}\u{0}abcMCPB_SIG_END") == "error: malformed signature trailer"
+    assert verdict("zipMCPB_SIG_V1\u{0}\u{0}\u{0}\u{0}MCPB_SIG_END").starts_with("error: malformed signature DER")
+    assert unsigned_size("zipMCPB_SIG_V1\u{3}\u{0}\u{0}\u{0}abcMCPB_SIG_END")? == 3
+
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(fixture(FIXTURE_UPSTREAM).view_of())
+    signed.push_byte(0)
+    assert unsigned_size(signed.view_of())? == signed.len()
+    assert verdict(signed.view_of()) == "error: bundle is not signed"
+}
+
+test "changing any content byte breaks a signature" {
+    let signed = fixture(FIXTURE_UPSTREAM)
+    let size = unsigned_size(signed.view_of())?
+    verify.property(seed: 11, trials: 60) { mut t =>
+        let changed = signed.clone()
+        let at = t.pick(size)
+        changed[at] ^= t.uint_span(1, 255).to_u8()
+        verdict(changed.view_of()).starts_with("error: ")
+    }
+}
+
+test "no single changed byte makes different content verify" {
+    let content = fixture(FIXTURE_CONTENT)
+    let signed = framed(FIXTURE_OPENSSL_P256)
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let changed = signed.clone()
+        let at = t.pick(changed.len())
+        changed[at] ^= t.uint_span(1, 255).to_u8()
+        if verdict(changed.view_of()).starts_with("error: ") { return true }
+        // Only unsigned CMS fields and certificate bytes outside the public key can change.
+        let size = try { unsigned_size(changed.view_of())? } catch { Error { .. } => 0 }
+        size == content.len() && std.bytes.eq(changed.view_of()[0..size], content.view_of())
+    }
+}
+
+test "no truncation of a signed bundle verifies" {
+    let signed = framed(FIXTURE_OPENSSL_P256)
+    verify.property(seed: 13, trials: 80) { mut t =>
+        verdict(signed.view_of()[0..t.pick(signed.len())]).starts_with("error: ")
+    }
+}
+
+test "the trailer records the content length for any content and signature bytes" {
+    verify.property(seed: 14, trials: 300) { mut t =>
+        let content = std.bytes.Bytes.new()
+        content.push_bytes(t.bytes(64).view_of())
+        if t.bool() { content.push_str("MCPB_SIG_V1") }
+        content.push_bytes(t.bytes(64).view_of())
+        if t.bool() { content.push_str("MCPB_SIG_END") }
+        let signature = t.bytes(128)
+        let signed = signature_frame(content.view_of(), signature.view_of())
+        let size = try { unsigned_size(signed.view_of())? } catch { Error { .. } => 0 }
+        size == content.len() && signed.len() == content.len() + signature.len() + 27
+    }
+}
+
+test "arbitrary signature bytes are rejected without trapping" {
+    verify.property(seed: 15, trials: 500) { mut t =>
+        let random = t.bytes(200)
+        // Usually wrap the noise in a well-formed ContentInfo and SignedData so the parser gets further.
+        let signature = if t.bool() {
+            let info = std.bytes.Bytes.new()
+            cms_put(mut info, 0x06, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02])
+            cms_put(mut info, 0xa0, cms_tlv(0x30, random.view_of()).view_of())
+            cms_tlv(0x30, info.view_of())
+        } else {
+            random
+        }
+        verdict(signature_frame("zip", signature.view_of()).view_of()).starts_with("error: ")
+    }
+}
+
+test "any content signed with a P-256 key verifies" {
+    verify.property(seed: 16, trials: 12) { mut t =>
+        let content = t.bytes(300)
+        try {
+            let signed = sign(content.view_of(), FIXTURE_P256_CERT, FIXTURE_P256_KEY)?
+            verify_signature(signed.view_of())? == FIXTURE_P256_FINGERPRINT
+                && unsigned_size(signed.view_of())? == content.len()
+        } catch { Error { .. } => false }
+    }
+}

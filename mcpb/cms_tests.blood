@@ -1,0 +1,33 @@
+namespace mcpb
+
+test "every DER length this writer emits reads back strictly" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let len = if t.bool() { t.uint_span(0, 300) } else { t.uint_span(65000, 70000) }
+        let body: Vec<u8> = Vec.filled(len, 0x5au8)
+        let encoded = cms_tlv(0x04, body.view_of())
+        let reader = tls.DerReader.new(encoded.view_of())
+        try {
+            let item = reader.next(encoded.view_of())?
+            reader.finish()?
+            item.tag == 0x04 && item.body.len.to_u64() == len
+        } catch { tls.BadDer { .. } => false }
+    }
+}
+
+test "signed attributes are in DER SET OF order for every digest" {
+    verify.property(seed: 22, trials: 60) { mut t =>
+        let content = t.bytes(100)
+        let pick = t.pick(3)
+        let hashes = [tls.HashAlg.Sha256, tls.HashAlg.Sha384, tls.HashAlg.Sha512]
+        let hash = hashes[pick]
+        let attributes = cms_attributes(hash, content.view_of())
+        let reader = tls.DerReader.new(attributes.view_of())
+        try {
+            let first = reader.next(attributes.view_of())?
+            let second = reader.next(attributes.view_of())?
+            reader.finish()?
+            // Equal SEQUENCE identifiers, so the shorter length sorts first.
+            first.body.len < second.body.len
+        } catch { tls.BadDer { .. } => false }
+    }
+}

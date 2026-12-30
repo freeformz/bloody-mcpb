@@ -1,0 +1,85 @@
+// Starter manifests for new bundles.
+namespace mcpb
+
+/// What differs between the starters of the server kinds.
+priv struct ManifestStarter {
+    version: str,
+    entry_point: str,
+    command: str,
+    args: Vec<str>,
+    pythonpath: str = "",
+    python: str = "",
+}
+
+priv fn manifest_starter(kind: str) -> ManifestStarter fails { Error } {
+    match kind {
+        "node" => ManifestStarter {
+            version: "0.3",
+            entry_point: "server/index.js",
+            command: "node",
+            args: [r"${__dirname}/server/index.js"],
+        },
+        "python" => ManifestStarter {
+            version: "0.3",
+            entry_point: "server/main.py",
+            command: "python",
+            args: [r"${__dirname}/server/main.py"],
+            pythonpath: r"${__dirname}/server/lib",
+        },
+        "binary" => ManifestStarter {
+            version: "0.3",
+            entry_point: "server/my-server",
+            command: r"${__dirname}/server/my-server",
+            args: [],
+        },
+        "uv" => ManifestStarter {
+            version: "0.4",
+            entry_point: "src/server.py",
+            command: "uv",
+            args: ["run", "--directory", r"${__dirname}", "src/server.py"],
+            python: ">=3.10",
+        },
+        _ => fail Error { message: "kind: expected \"node\", \"python\", \"binary\" or \"uv\"" },
+    }
+}
+
+/// The text of a new `manifest.json`: indented JSON, valid for [[parse_manifest]], ending in a newline.
+///
+/// `kind` is "node", "python" or "binary" (manifest version 0.3), or "uv" (version 0.4). `name` and `author` must not be
+/// blank. Edit the result: the description and the server's file names are placeholders.
+pub fn init_manifest(name: str, kind: str, author: str) -> str fails { Error } {
+    if name.trim().is_empty() { fail Error { message: "name: must not be blank" } }
+    if author.trim().is_empty() { fail Error { message: "author.name: must not be blank" } }
+    let starter = manifest_starter(kind)?
+
+    let w = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("manifest_version", starter.version.clone())
+        w.field_str("name", name.clone())
+        w.field_str("version", "1.0.0")
+        w.field_str("description", "A MCPB bundle")
+        w.field_object("author") { mut w => w.field_str("name", author.clone()) }
+        w.field_object("server") { mut w =>
+            w.field_str("type", kind.clone())
+            w.field_str("entry_point", starter.entry_point.clone())
+            w.field_object("mcp_config") { mut w =>
+                w.field_str("command", starter.command.clone())
+                w.field_array("args") { mut w =>
+                    for arg in starter.args { w.str(arg.clone()) }
+                }
+                if !starter.pythonpath.is_empty() {
+                    w.field_object("env") { mut w => w.field_str("PYTHONPATH", starter.pythonpath.clone()) }
+                }
+            }
+        }
+        if !starter.python.is_empty() {
+            w.field_object("compatibility") { mut w =>
+                w.field_object("runtimes") { mut w => w.field_str("python", starter.python.clone()) }
+            }
+        }
+    }
+    let pretty = try { std.json.format_pretty(w.finish())? } catch {
+        std.json.Bad { .. } => fail Error { message: "manifest: could not format the starter manifest" }
+    }
+    "$pretty\n"
+}

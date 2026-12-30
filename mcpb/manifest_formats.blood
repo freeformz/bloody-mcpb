@@ -1,0 +1,64 @@
+// String formats of the manifest specification.
+namespace mcpb
+
+/// An absolute URL of any scheme, as the WHATWG URL Standard defines it.
+priv fn manifest_is_url(s: str) -> bool {
+    try { let _url = std.url.parse(s)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// An ASCII email address of the common `local@host.tld` shape, not all that RFC 5322 allows.
+priv fn manifest_is_email(s: str) -> bool {
+    let parts = s.split("@")
+    if parts.len() != 2 || s.contains("..") { return false }
+
+    let local = parts[0].clone()
+    if local.is_empty() || local.starts_with(".") { return false }
+    for i in 0..local.len() {
+        let b = local.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-' || b == '\'' || b == '.') { return false }
+    }
+    let last = local.byte(local.len() - 1)
+    if last == '\'' || last == '.' { return false }
+
+    let labels = parts[1].split(".")
+    if labels.len() < 2 { return false }
+    let tld = labels[labels.len() - 1].clone()
+    if tld.len() < 2 { return false }
+    for i in 0..tld.len() {
+        if !std.text.is_ascii_alpha(tld.byte(i)) { return false }
+    }
+    for n in 0..labels.len() - 1 {
+        if labels[n].is_empty() || labels[n].starts_with("-") { return false }
+        for i in 0..labels[n].len() {
+            let b = labels[n].byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '-') { return false }
+        }
+    }
+    true
+}
+
+/// `WIDTHxHEIGHT` in decimal digits.
+priv fn manifest_is_size(s: str) -> bool {
+    let parts = s.split("x")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+/// The shape of a BCP 47 tag: subtags of 1 to 8 letters or digits, the first of at least 2, joined by `-`.
+priv fn manifest_is_locale(s: str) -> bool {
+    let subtags = s.split("-")
+    for n in 0..subtags.len() {
+        let shortest = if n == 0 { 2 } else { 1 }
+        if subtags[n].len() < shortest || subtags[n].len() > 8 { return false }
+        for i in 0..subtags[n].len() {
+            if !std.text.is_ascii_alnum(subtags[n].byte(i)) { return false }
+        }
+    }
+    true
+}

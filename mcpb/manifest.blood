@@ -1,0 +1,79 @@
+// Parsing and validation of MCPB `manifest.json` documents. See docs/manifest.md.
+namespace mcpb
+
+/// A validated MCPB manifest. Strings for fields the manifest leaves out are empty.
+pub struct Manifest {
+    /// "0.1", "0.2", "0.3" or "0.4", also when the manifest only has the deprecated `dxt_version`.
+    pub manifest_version: str,
+    pub name: str,
+    pub version: str,
+    /// "node", "python", "binary" or "uv".
+    pub server_type: str,
+    /// As written in the manifest: it is not checked to be a safe or existing path.
+    pub entry_point: str,
+    pub description: str,
+    pub display_name: str,
+    pub author_name: str,
+    /// As written in the manifest: a path in the bundle or a URL.
+    pub icon: str,
+}
+
+/// Parses and validates the text of a `manifest.json`.
+///
+/// Validation is strict: unknown fields, fields newer than the manifest's version and duplicate object keys are errors.
+/// The error message has one `path: problem` line per problem found (at most 32 of them).
+///
+/// Only the document is checked. Whether `entry_point`, `icon` and other paths exist in a bundle is up to the caller.
+pub fn parse_manifest(text: str) -> Manifest fails { Error } {
+    let doc: std.json.Doc = try { std.json.Doc.parse(text)? } catch {
+        bad => fail Error { message: "manifest: invalid JSON at byte ${bad.at}: expected ${bad.expected}" }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail Error { message: "manifest: expected a JSON object" } }
+
+    // Duplicates are refused first, so that every later lookup by key is unambiguous.
+    if manifest_duplicate(root) is .Some(path) { fail Error { message: "$path: duplicate key" } }
+
+    let minor = manifest_minor(root)?
+    manifest_check(root, minor)?
+
+    let server = root.get("server")
+    let author = root.get("author")
+    Manifest {
+        manifest_version: "0.$minor",
+        name: manifest_text(root, "name"),
+        version: manifest_text(root, "version"),
+        server_type: match server { .Some(s) => manifest_text(s, "type"), .None => "" },
+        entry_point: match server { .Some(s) => manifest_text(s, "entry_point"), .None => "" },
+        description: manifest_text(root, "description"),
+        display_name: manifest_text(root, "display_name"),
+        author_name: match author { .Some(a) => manifest_text(a, "name"), .None => "" },
+        icon: manifest_text(root, "icon"),
+    }
+}
+
+/// The string value of an object member, or "" when it is absent or not a string.
+priv fn manifest_text(object: std.json.DocNode, key: str) -> str {
+    match object.get(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// The minor number of a supported version string: 3 for "0.3".
+priv fn manifest_supported_minor(version: str) -> Option<u64> {
+    match version {
+        "0.1" => .Some(1),
+        "0.2" => .Some(2),
+        "0.3" => .Some(3),
+        "0.4" => .Some(4),
+        _ => .None,
+    }
+}
+
+/// `manifest_version` decides which rules apply; the deprecated `dxt_version` is the fallback.
+priv fn manifest_minor(root: std.json.DocNode) -> u64 fails { Error } {
+    if manifest_supported_minor(manifest_text(root, "manifest_version")) is .Some(minor) { return minor }
+    if manifest_supported_minor(manifest_text(root, "dxt_version")) is .Some(minor) { return minor }
+    fail Error { message: "manifest_version: missing or unsupported (supported: 0.1, 0.2, 0.3, 0.4)" }
+}

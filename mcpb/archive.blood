@@ -1,0 +1,390 @@
+namespace mcpb
+
+/// Most entries a bundle may hold.
+pub const MAX_ENTRIES: u64 = 65_536
+/// Largest single file in a bundle, uncompressed.
+pub const MAX_FILE_BYTES: u64 = 268_435_456
+/// Largest sum of the uncompressed files in a bundle.
+pub const MAX_TOTAL_BYTES: u64 = 536_870_912
+/// Largest bundle file.
+pub const MAX_BUNDLE_BYTES: u64 = 536_870_912
+/// Longest path inside a bundle, in bytes.
+pub const MAX_PATH_BYTES: u64 = 1_024
+/// Largest `manifest.json` or `.mcpbignore`.
+pub const MAX_METADATA_BYTES: u64 = 1_048_576
+
+priv const MAX_NAME_BYTES: u64 = 255
+priv const MANIFEST_PATH: str = "manifest.json"
+priv const IGNORE_PATH: str = ".mcpbignore"
+
+// Unix `st_mode` / ZIP external attribute values.
+priv const HOST_UNIX: u16 = 3
+priv const HOST_DARWIN: u16 = 19
+priv const TYPE_MASK: u32 = 0o170000
+priv const TYPE_FILE: u32 = 0o100000
+priv const TYPE_DIR: u32 = 0o040000
+priv const PERMISSIONS: u32 = 0o777
+priv const DEFAULT_PERMISSIONS: u32 = 0o644
+priv const OWNER_READ_WRITE: u32 = 0o600
+
+// A validated bundle entry. Directory entries have their trailing "/" removed from `path`.
+priv struct Member {
+    priv index: u64
+    priv path: str
+    priv is_dir: bool
+    priv size: u64
+    priv permissions: u32
+}
+
+// A bundle whose entry names, types and sizes have all been checked. Contents are verified as they are decoded.
+priv struct Bundle {
+    priv archive: zip.Archive
+    priv members: Vec<Member>
+}
+
+/// Build a bundle from the extension in `directory`, which must hold a valid `manifest.json`.
+///
+/// Files matched by [[Ignore.defaults]] or by `directory/.mcpbignore` are left out. Only file entries are
+/// written, sorted by path, with their Unix permission bits; the same tree always gives the same bytes.
+/// Symbolic links, special files and names that cannot be unpacked are refused unless excluded.
+pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let root = stat_following(directory)?
+    if root.kind != std.sys.FileKind.Dir { fail Error { message: "not a directory: $directory" } }
+    let ignore = Ignore.defaults()
+    let ignore_file = std.path.join(directory, IGNORE_PATH)
+    if path_exists(ignore_file)? {
+        ignore.add(utf8(read_file(ignore_file, MAX_METADATA_BYTES)?, IGNORE_PATH)?)
+    }
+    let files = collect_files(directory, ignore)?
+    if !files.contains(MANIFEST_PATH.clone()) {
+        fail Error { message: "no manifest.json to pack in $directory (is it missing or ignored?)" }
+    }
+    let _ = parse_manifest(utf8(read_file(std.path.join(directory, MANIFEST_PATH), MAX_METADATA_BYTES)?, MANIFEST_PATH)?)?
+    let archive = zip.Archive.new()
+    let total: u64 = 0
+    for path in files {
+        let full = std.path.join(directory, path)
+        let permissions = stat_entry(full)?.mode.to_u32() & PERMISSIONS
+        let bytes = read_file(full, MAX_FILE_BYTES)?
+        total = add_to_total(total, bytes.len())?
+        add_file(mut archive, path, bytes.view_of(), if permissions == 0 { DEFAULT_PERMISSIONS } else { permissions })?
+    }
+    finish(archive)?
+}
+
+/// Extract an unsigned bundle into `directory`, which must not exist yet; missing parents are created.
+///
+/// Every entry name, type and size is checked before anything is written. Files keep the bundle's Unix
+/// permission bits, always readable and writable by their owner and subject to the umask. If extraction fails,
+/// `directory` is removed again.
+pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error } {
+    let bundle = read_bundle(data)?
+    if directory.is_empty() { fail Error { message: "no destination directory given" } }
+    create_new_directory(directory)?
+    errdefer remove_quietly(directory)
+    for member in bundle.members {
+        let path = std.path.join(directory, member.path)
+        if member.is_dir {
+            make_directories(path)?
+        } else {
+            if parent_of(member.path) is .Some(parent) { make_directories(std.path.join(directory, parent))? }
+            let bytes = decode(bundle, member)?
+            write_new_file(path, bytes.view_of(), member.permissions | OWNER_READ_WRITE)?
+        }
+    }
+}
+
+/// Repack an unsigned bundle in the form [[pack]] writes: validate its manifest, drop directory entries and
+/// every file excluded by [[Ignore.defaults]] or the bundle's own `.mcpbignore`, sort and recompress.
+///
+/// Unlike the reference tool it neither rewrites `manifest.json` nor prunes development dependencies.
+pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
+    let bundle = read_bundle(data)?
+    let ignore = Ignore.defaults()
+    // Members parallel the archive's entries, and directory entries keep their "/" there, so these find only files.
+    if bundle.archive.find(IGNORE_PATH) is .Some(i) {
+        ignore.add(metadata_text(bundle, bundle.members[i])?)
+    }
+    let kept: Vec<str> = [
+        member.path.clone() for member in bundle.members if !member.is_dir && !ignore.excludes_file(member.path)
+    ]
+    kept.sort()
+    if !kept.contains(MANIFEST_PATH.clone()) {
+        fail Error { message: "the bundle has no manifest.json to keep" }
+    }
+    let _ = read_manifest(bundle)?
+    let archive = zip.Archive.new()
+    for path in kept {
+        let .Some(i) = bundle.archive.find(path) else { fail Error { message: "lost bundle entry: $path" } }
+        let bytes = decode(bundle, bundle.members[i])?
+        add_file(mut archive, path, bytes.view_of(), bundle.members[i].permissions)?
+    }
+    finish(archive)?
+}
+
+/// Read and validate the manifest of an unsigned bundle without extracting it.
+pub fn inspect(data: [u8]) -> Manifest fails { Error } {
+    let bundle = read_bundle(data)?
+    read_manifest(bundle)?
+}
+
+priv fn reader_options() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_ENTRIES,
+        max_archive_bytes: MAX_BUNDLE_BYTES,
+        max_entry_bytes: MAX_FILE_BYTES,
+        max_inflated_bytes: MAX_TOTAL_BYTES,
+        max_inflate_bytes: MAX_FILE_BYTES,
+    }
+}
+
+priv fn read_bundle(data: [u8]) -> Bundle fails { Error } {
+    if ends_with_bytes(data, SIGNATURE_FOOTER) {
+        fail Error { message: "the bundle is signed: remove the signature block first" }
+    }
+    let archive = try { zip.Archive.from_bytes_with(data, reader_options())? } catch {
+        e => fail Error { message: "invalid bundle: ${e}" },
+    }
+    let members: Vec<Member> = []
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let is_dir = entries[i].path.ends_with("/")
+        let end = entries[i].path.len() - (if is_dir { 1 } else { 0 })
+        let path = entries[i].path[0..end].clone()
+        check_path(path)?
+        let host = entries[i].version_made_by >> 8
+        let mode: u32 = if host == HOST_UNIX || host == HOST_DARWIN { entries[i].external_attrs >> 16 } else { 0 }
+        let kind = mode & TYPE_MASK
+        if kind != 0 && kind != (if is_dir { TYPE_DIR } else { TYPE_FILE }) {
+            fail Error { message: "bundle entry is a link or special file: $path" }
+        }
+        if is_dir && entries[i].uncompressed_size != 0 {
+            fail Error { message: "bundle directory entry has contents: $path" }
+        }
+        let permissions = if mode & PERMISSIONS == 0 { DEFAULT_PERMISSIONS } else { mode & PERMISSIONS }
+        members.push(Member { index: i, path, is_dir, size: entries[i].uncompressed_size, permissions })
+    }
+    check_tree(members.view_of())?
+    Bundle { archive, members }
+}
+
+// Refuse a path used both as a file and as a directory. Binary search, so hostile names cannot degrade a hash table.
+priv fn check_tree(members: [Member]) fails { Error } {
+    let files: Vec<str> = [member.path.clone() for member in members if !member.is_dir]
+    files.sort()
+    for member in members {
+        let parts = member.path.split("/")
+        let prefix = ""
+        for i in 0..parts.len() {
+            if i > 0 { prefix.push("/") }
+            prefix.push(parts[i])
+            if i + 1 == parts.len() && !member.is_dir { continue }
+            if sorted_holds(files, prefix) {
+                fail Error { message: "bundle path is both a file and a directory: $prefix" }
+            }
+        }
+    }
+}
+
+priv fn sorted_holds(sorted: Vec<str>, path: str) -> bool {
+    try {
+        let _ = sorted.binary_search(path.clone())?
+        true
+    } catch {
+        NotFound {} => false,
+    }
+}
+
+// Accept only relative, normalized paths that mean the same thing to every extractor.
+priv fn check_path(path: str) fails { Error } {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        fail Error { message: "empty or overlong path in bundle" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f || b == '\\' {
+            fail Error { message: "control character or backslash in bundle path" }
+        }
+    }
+    if path.len() >= 2 && path.byte(1) == ':' {
+        fail Error { message: "drive letter in bundle path: $path" }
+    }
+    // A leading, trailing or doubled "/" shows up as an empty segment.
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.len() > MAX_NAME_BYTES {
+            fail Error { message: "unsafe bundle path: $path" }
+        }
+    }
+}
+
+priv fn decode(bundle: Bundle, member: Member) -> Vec<u8> fails { Error } {
+    try { bundle.archive.bytes_at(member.index, reader_options())? } catch {
+        e => fail Error { message: "cannot read ${member.path} from the bundle: ${e}" },
+    }
+}
+
+priv fn metadata_text(bundle: Bundle, member: Member) -> str fails { Error } {
+    if member.size > MAX_METADATA_BYTES { fail Error { message: "${member.path} is too large" } }
+    utf8(decode(bundle, member)?, member.path)?
+}
+
+priv fn read_manifest(bundle: Bundle) -> Manifest fails { Error } {
+    let .Some(i) = bundle.archive.find(MANIFEST_PATH) else {
+        fail Error { message: "the bundle has no manifest.json" }
+    }
+    parse_manifest(metadata_text(bundle, bundle.members[i])?)?
+}
+
+priv fn utf8(move bytes: Vec<u8>, name: str) -> str fails { Error } {
+    try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail Error { message: "$name is not valid UTF-8" },
+    }
+}
+
+priv fn ends_with_bytes(data: [u8], suffix: str) -> bool {
+    if data.len() < suffix.len() { return false }
+    let start = data.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if data[start + i] != suffix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn add_to_total(total: u64, size: u64) -> u64 fails { Error } {
+    if size > MAX_TOTAL_BYTES - total { fail Error { message: "the bundle contents exceed the size limit" } }
+    total + size
+}
+
+// Append one regular file, deflated unless that would grow it.
+priv fn add_file(mut archive: zip.Archive, path: str, bytes: [u8], permissions: u32) fails { Error } {
+    let deflated = std.compress.deflate.deflate_level(bytes, 9)
+    let stored = deflated.len() >= bytes.len()
+    let entry = zip.Entry {
+        path: path.clone(),
+        method: if stored { zip.Method.Stored } else { zip.Method.Deflated },
+        crc32: std.hash.crc32(bytes),
+        uncompressed_size: bytes.len(),
+        raw_compressed: if stored { bytes.to_vec() } else { deflated },
+        version_made_by: (HOST_UNIX << 8) | 20,
+        external_attrs: (TYPE_FILE | permissions) << 16,
+    }
+    try { archive.put_entry(move entry)? } catch {
+        e => fail Error { message: "cannot add $path to the bundle: ${e}" },
+    }
+}
+
+priv fn finish(archive: zip.Archive) -> Vec<u8> fails { Error } {
+    let data = archive.to_bytes()
+    if data.len() > MAX_BUNDLE_BYTES { fail Error { message: "the bundle exceeds the size limit" } }
+    data
+}
+
+// Every file to pack under `root`, as sorted bundle paths. Excluded directories are not entered.
+priv fn collect_files(root: str, ignore: Ignore) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let dir = try { pending.pop()? } catch { NotFound {} => break }
+        let full = if dir.is_empty() { "$root" } else { std.path.join(root, dir) }
+        let listing = try { std.sys.Fs.list_lossless(full)? } catch {
+            std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        }
+        if !listing.invalid.is_empty() { fail Error { message: "file name is not valid UTF-8 in $full" } }
+        for item in listing.entries {
+            let path = if dir.is_empty() { item.name.clone() } else { "$dir/${item.name}" }
+            let stat = stat_entry(std.path.join(root, path))?
+            if ignore.excludes(path, stat.kind == std.sys.FileKind.Dir) { continue }
+            match stat.kind {
+                .Dir => {
+                    check_path(path)?
+                    pending.push(path)
+                }
+                .File => {
+                    check_path(path)?
+                    if files.len() >= MAX_ENTRIES { fail Error { message: "too many files to pack" } }
+                    files.push(path)
+                }
+                .Symlink => fail Error { message: "symbolic link (exclude it in .mcpbignore): $path" },
+                .Other => fail Error { message: "not a regular file (exclude it in .mcpbignore): $path" },
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() < 2 { return .None }
+    let _ = parts.pop() ?? ""
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn io_failure(kind: std.sys.IoKind, path: str) -> Error {
+    let reason = match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid (too large or not a regular file)",
+        .Other { code } => "I/O error $code",
+        _ => "I/O error",
+    }
+    Error { message: "$path: $reason" }
+}
+
+priv fn stat_entry(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+priv fn stat_following(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+// A regular file of at most `limit` bytes, never followed through a symbolic link.
+priv fn read_file(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try { std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, limit)?) } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+priv fn create_new_directory(directory: str) needs { std.sys.Fs } fails { Error } {
+    let parent = std.path.parent(directory) ?? ""
+    if !parent.is_empty() { make_directories(parent)? }
+    try { std.sys.Fs.create_dir(directory)? } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+    }
+}
+
+priv fn make_directories(path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+// Exclusive creation: never overwrites a file and never writes through a link.
+priv fn write_new_file(path: str, bytes: [u8], permissions: u32) needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, permissions)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+priv fn remove_quietly(directory: str) needs { std.sys.Fs } {
+    // Cleanup after a failure that is already being reported; there is nothing better to do with a second one.
+    std.sys.Fs.remove_tree(directory) ?? ()
+}

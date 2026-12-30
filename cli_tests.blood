@@ -1,0 +1,216 @@
+namespace bmcpb
+
+/// The files every test starts with: an extension directory, a bundle and a signed look-alike of it.
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError, mcpb.Error } {
+    std.sys.Fs.make_dir_all("/ext/server")?
+    std.sys.write_text("/ext/server/index.js", "console.log('hi')\n")?
+    std.sys.write_text("/ext/manifest.json", mcpb.init_manifest("demo", "node", "Ann")?)?
+    let bundle = mcpb.pack("/ext")?
+    std.sys.Fs.write_atomic("/demo.mcpb", bundle)?
+    std.sys.Fs.write_atomic("/signed.mcpb", with_signature_block(bundle))?
+    std.sys.write_text("/cert.pem", "not a certificate\n")?
+    std.sys.write_text("/key.pem", "not a key\n")?
+}
+
+/// Appends a block framed as the MCPB signature format is, around bytes that sign nothing.
+priv fn with_signature_block(bundle: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bundle)
+    out.push_str("MCPB_SIG_V1")
+    out.push_u32_le(4)
+    out.push_str("junk")
+    out.push_str("MCPB_SIG_END")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn stdout() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let text = std.sys.Stdio.Capture.stdout_text()?
+    std.sys.Stdio.Capture.clear_stdout()
+    text
+}
+
+priv fn stderr() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let text = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    text
+}
+
+test "help and version warn about the cryptography and exit 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(["--help"]) == 0
+        let help = stdout()?
+        assert help.contains("WARNING: Blood cryptography is pre-alpha and unaudited; not for production.")
+        assert help.contains("Verification checks integrity only, not trust.")
+        for command in ["sign", "verify"] {
+            assert run([command.clone(), "--help"]) == 0
+            assert stdout()?.contains("unaudited")
+        }
+        assert run(["--version"]) == 0
+        assert stdout()? == "bmcpb 0.1.0\n"
+    }
+}
+
+test "usage errors exit 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run([]) == 2
+        assert run(["frobnicate"]) == 2
+        assert run(["init", "--type", "ruby"]) == 2
+        assert run(["clean", "only-input.mcpb"]) == 2
+        assert run(["sign", "a.mcpb", "b.mcpb"]) == 2
+        assert stderr()?.contains("--cert")
+    }
+}
+
+test "init writes a starter manifest once" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(["init", "/new/tool", "-t", "python", "-a", "Ann"]) == 0
+        let text = std.sys.Fs.read_text("/new/tool/manifest.json")?
+        assert mcpb.parse_manifest(text)?.name == "tool"
+        std.sys.write_text("/new/tool/manifest.json", "edited")?
+        assert run(["init", "/new/tool"]) == 1
+        assert std.sys.Fs.read_text("/new/tool/manifest.json")? == "edited"
+        assert run(["init", "/new/tool", "--force", "--name", "other"]) == 0
+        assert mcpb.parse_manifest(std.sys.Fs.read_text("/new/tool/manifest.json")?)?.name == "other"
+    }
+}
+
+test "pack, inspect and unpack a directory" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run(["validate", "/ext"]) == 0
+        assert run(["pack", "/ext", "/out.mcpb"]) == 0
+        assert run(["validate", "/out.mcpb"]) == 0
+        let _ = stdout()?
+        assert run(["info", "/out.mcpb"]) == 0
+        let report = stdout()?
+        assert report.contains("name: demo\n")
+        assert report.contains("signature: none\n")
+        assert run(["unpack", "/out.mcpb", "/unpacked"]) == 0
+        assert std.sys.Fs.exists("/unpacked/manifest.json")?
+        assert run(["unpack", "/out.mcpb", "/unpacked"]) == 1
+    }
+}
+
+test "pack refuses to replace a file it would pack into itself" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        std.sys.write_text("/ext/out.zip", "old")?
+        assert run(["pack", "/ext", "/ext/out.zip", "--force"]) == 1
+        assert std.sys.Fs.read_text("/ext/out.zip")? == "old"
+        std.sys.write_text("/ext/old.mcpb", "old")?
+        assert run(["pack", "/ext", "/ext/old.mcpb", "--force"]) == 0
+        assert run(["validate", "/ext/old.mcpb"]) == 0
+    }
+}
+
+test "signed bundles are never re-signed or cleaned, and unsign restores the original" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run(["sign", "/signed.mcpb", "/twice.mcpb", "--cert", "/cert.pem", "--key", "/key.pem"]) == 1
+        assert stderr()?.contains("already signed")
+        assert run(["clean", "/signed.mcpb", "/cleaned.mcpb"]) == 1
+        assert stderr()?.contains("bmcpb unsign")
+        assert !std.sys.Fs.exists("/twice.mcpb")?
+        assert !std.sys.Fs.exists("/cleaned.mcpb")?
+        assert run(["info", "/signed.mcpb"]) == 0
+        assert stdout()?.contains("signature: present, not checked")
+        assert run(["unsign", "/signed.mcpb", "/plain.mcpb"]) == 0
+        assert stderr()?.contains("WARNING")
+        assert std.sys.Fs.read("/plain.mcpb")? == std.sys.Fs.read("/demo.mcpb")?
+        assert run(["unsign", "/plain.mcpb", "/again.mcpb"]) == 1
+        assert !std.sys.Fs.exists("/again.mcpb")?
+    }
+}
+
+test "verify fails on a bundle without a signature" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        assert run(["verify", "/demo.mcpb"]) == 1
+        assert stderr()?.contains("WARNING")
+        assert stdout()? == ""
+    }
+}
+
+test "no command changes an existing file without --force" {
+    let words = [
+        "init", "validate", "pack", "unpack", "clean", "info", "sign", "verify", "unsign", "/ext", "/demo.mcpb",
+        "/signed.mcpb", "/ext/manifest.json", "/cert.pem", "/key.pem", "/new.mcpb", "--cert", "--key", "--",
+    ]
+    let kept = ["/ext/manifest.json", "/ext/server/index.js", "/demo.mcpb", "/signed.mcpb", "/cert.pem", "/key.pem"]
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let args: Vec<str> = []
+        args.push(words[t.pick(9)].clone())
+        for _ in 0..t.pick(6) { args.push(words[t.pick(words.len())].clone()) }
+        let unchanged = true
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            try {
+                fixture()?
+                let before: Vec<Vec<u8>> = []
+                for path in kept { before.push(std.sys.Fs.read(path)?) }
+                let status = run(args)
+                if status > 2 { unchanged = false }
+                for i in 0..kept.len() {
+                    if std.sys.Fs.read(kept[i])? != before[i] { unchanged = false }
+                }
+            } catch {
+                std.sys.IoError { .. } => { unchanged = false }
+                mcpb.Error { .. } => { unchanged = false }
+            }
+        }
+        unchanged
+    }
+}
+
+test "write_output replaces only with force and writes exactly the bytes" {
+    verify.property(seed: 11, trials: 100) { mut t =>
+        let data: Vec<u8> = []
+        for _ in 0..t.pick(64) { data.push(t.pick(256).to_u8()) }
+        let taken = t.pick(2) == 1
+        let force = t.pick(2) == 1
+        let holds = false
+        provide { std.sys.MemFs } {
+            try {
+                if taken { std.sys.write_text("/out", "old")? }
+                let wrote = try write_output("/out", data, force)
+                let expected = if taken && !force { std.bytes.of_str("old") } else { data.clone() }
+                holds = wrote.is_ok() == (!taken || force) && std.sys.Fs.read("/out")? == expected
+            } catch {
+                std.sys.IoError { .. } => { holds = false }
+            }
+        }
+        holds
+    }
+}
+
+test "printable output has no control or direction characters and keeps the others" {
+    verify.property(seed: 23, trials: 300) { mut t =>
+        let text = ""
+        let safe = ""
+        for _ in 0..t.pick(32) {
+            let c = t.pick(8304).to_u32()
+            std.text.push_char(mut text, std.text.Char(c))
+            if is_unsafe(c) { safe.push("?") } else { std.text.push_char(mut safe, std.text.Char(c)) }
+        }
+        let shown = printable(text)
+        let clean = true
+        for c: u32 in shown.chars() {
+            if c < 32 || c == 127 || c == 0x1B || c == 0x202E || c == 0x2066 { clean = false }
+        }
+        clean && shown == safe && printable(shown) == shown
+    }
+}
+
+test "a bundle's default unpack directory is its name without the suffix" {
+    verify.property(seed: 31, trials: 100) { mut t =>
+        let letters = ["a", "Z", "0", "-", "_", " ", "é"]
+        let stem = "x"
+        for _ in 0..t.pick(12) { stem.push(letters[t.pick(letters.len())]) }
+        (try bundle_stem("dist/$stem.mcpb")) is .Ok(found) && found == stem
+    }
+}
+
+test "a bundle name that cannot name a directory is refused" {
+    for name in [".mcpb", "dist/..mcpb", "tool.zip", "...mcpb", "/"] {
+        assert (try bundle_stem(name)).is_err()
+    }
+}

@@ -1,0 +1,335 @@
+namespace mcpb
+
+/// Test JSON is written with `'` for `"`.
+fn manifest_q(text: str) -> str {
+    text.replace("'", "\"")
+}
+
+fn manifest_test_server() -> str {
+    manifest_q(r"{'type':'node','entry_point':'server/index.js','mcp_config':{'command':'node'}}")
+}
+
+/// A minimal manifest. `extra` is further members, each starting with a comma.
+fn manifest_sample(version: str, server: str, extra: str) -> str {
+    let head = manifest_q("{'manifest_version':'$version','name':'demo','version':'1.0.0','description':'d',")
+    let author = manifest_q("'author':{'name':'me'},")
+    let key = manifest_q("'server':")
+    "$head$author$key$server$extra}"
+}
+
+/// A 0.3 manifest with `extra` members.
+fn manifest_with(extra: str) -> str {
+    manifest_sample("0.3", manifest_test_server(), extra)
+}
+
+/// The error message for `text`, or "" when it is valid.
+fn manifest_error(text: str) -> str {
+    try { let _m = parse_manifest(text)?; "" } catch { Error { message } => message }
+}
+
+/// Each case is extra members and a part of the error they must cause. Returns the cases that did not.
+fn manifest_unrejected(cases: [(str, str)]) -> Vec<str> {
+    let misses: Vec<str> = []
+    for case in cases {
+        let message = manifest_error(manifest_with(case.0))
+        if !message.contains(case.1) { misses.push("${case.0} gave \"$message\", not \"${case.1}\"") }
+    }
+    misses
+}
+
+test "manifest: fields of a minimal manifest" {
+    let m = parse_manifest(manifest_with(""))?
+    assert m.manifest_version == "0.3"
+    assert m.name == "demo"
+    assert m.version == "1.0.0"
+    assert m.server_type == "node"
+    assert m.entry_point == "server/index.js"
+    assert m.description == "d"
+    assert m.author_name == "me"
+    assert m.display_name == ""
+    assert m.icon == ""
+}
+
+test "manifest: every version parses" {
+    for version in ["0.1", "0.2", "0.3", "0.4"] {
+        assert parse_manifest(manifest_sample(version, manifest_test_server(), ""))?.manifest_version == version
+    }
+}
+
+test "manifest: a full manifest" {
+    let extra = """
+        ,"$$schema":"s","dxt_version":"0.3","display_name":"Demo","long_description":"long",
+        "repository":{"type":"git","url":"git+ssh://git@github.com/a/b.git"},
+        "homepage":"https://example.com","documentation":"https://example.com/d","support":"mailto:a@example.com",
+        "icon":"icon.png","icons":[{"src":"i.png","size":"16x16","theme":"dark"},{"src":"j.png","size":"512x512"}],
+        "screenshots":["a.png"],"localization":{"resources":"l/$${LOCALE}.json","default_locale":"zh-Hans"},
+        "tools":[{"name":"t"},{"name":"u","description":"d"}],"tools_generated":true,
+        "prompts":[{"name":"p","description":"d","arguments":["x"],"text":"$${arguments.x}"}],"prompts_generated":false,
+        "keywords":["k"],"license":"MIT","privacy_policies":["https://example.com/p"],
+        "compatibility":{"claude_desktop":">=1.0.0","platforms":["darwin","win32","linux"],
+            "runtimes":{"python":">=3.8","node":">=16"}},
+        "user_config":{"a":{"type":"string","title":"t","description":"d","required":true,"sensitive":true},
+            "b":{"type":"number","title":"t","description":"d","default":1.5,"min":-1,"max":1e3},
+            "c":{"type":"directory","title":"t","description":"d","multiple":true,"default":["$${HOME}"]},
+            "d":{"type":"boolean","title":"t","description":"d","default":false},
+            "e":{"type":"file","title":"t","description":"d","default":"x"}},
+        "_meta":{"com.example":{"deep":[null,1,{"x":true}]},"org.example":{}}
+    """
+    assert manifest_error(manifest_with(extra)) == ""
+    let m = parse_manifest(manifest_with(extra))?
+    assert m.display_name == "Demo"
+    assert m.icon == "icon.png"
+}
+
+test "manifest: platform overrides are partial launch configurations" {
+    let launch = manifest_q(r"'command':'b','args':[],'env':{'A':'1'}")
+    let overrides = manifest_q(r"'platform_overrides':{'win32':{'command':'b.exe'},'darwin':{'env':{}},'freebsd':{}}")
+    let head = manifest_q(r"{'type':'binary','entry_point':'b','mcp_config':{")
+    let server = "$head$launch,$overrides}}"
+    assert parse_manifest(manifest_sample("0.3", server, ""))?.server_type == "binary"
+
+    for case in [
+        (manifest_q(r"{'command':1}"), "server.mcp_config.command: expected a string"),
+        (manifest_q(r"{'command':'c','args':'a'}"), "server.mcp_config.args: expected an array"),
+        (manifest_q(r"{'command':'c','args':['a',2]}"), "server.mcp_config.args[1]: expected a string"),
+        (manifest_q(r"{'command':'c','env':{'K':true}}"), "server.mcp_config.env.K: expected a string"),
+        (manifest_q(r"{'command':'c','cwd':'/'}"), "server.mcp_config.cwd: unknown field"),
+        (manifest_q(r"{'args':[]}"), "server.mcp_config.command: required field is missing"),
+        (manifest_q(r"{'command':'c','platform_overrides':{'linux':[]}}"), "platform_overrides.linux: expected an object"),
+        (
+            manifest_q(r"{'command':'c','platform_overrides':{'linux':{'platform_overrides':{}}}}"),
+            "platform_overrides.linux.platform_overrides: unknown field",
+        ),
+    ] {
+        let server = "${manifest_q(r"{'type':'node','entry_point':'s','mcp_config':")}${case.0}}"
+        assert manifest_error(manifest_sample("0.3", server, "")).contains(case.1)
+    }
+}
+
+test "manifest: nested rules" {
+    let misses = manifest_unrejected([
+        (manifest_q(r",'extra':1"), "extra: unknown field for manifest version 0.3"),
+        (manifest_q(r",'dxt_version':'0.2'"), "dxt_version: expected \"0.3\""),
+        (manifest_q(r",'display_name':null"), "display_name: expected a string"),
+        (manifest_q(r",'tools_generated':'yes'"), "tools_generated: expected a boolean"),
+        (manifest_q(r",'keywords':['a',1]"), "keywords[1]: expected a string"),
+        (manifest_q(r",'homepage':'example.com'"), "homepage: expected an absolute URL"),
+        (manifest_q(r",'repository':{'type':'git'}"), "repository.url: required field is missing"),
+        (manifest_q(r",'repository':{'type':'git','url':'u','x':1}"), "repository.url: expected an absolute URL"),
+        (manifest_q(r",'tools':[{'description':'d'}]"), "tools[0].name: required field is missing"),
+        (manifest_q(r",'tools':[{'name':'a','inputSchema':{}}]"), "tools[0].inputSchema: unknown field"),
+        (manifest_q(r",'prompts':[{'name':'p'}]"), "prompts[0].text: required field is missing"),
+        (manifest_q(r",'prompts':[{'name':'p','text':'t','arguments':[1]}]"), "prompts[0].arguments[0]: expected a string"),
+        (manifest_q(r",'privacy_policies':['nope']"), "privacy_policies[0]: expected an absolute URL"),
+        (manifest_q(r",'compatibility':{'my_client':'>1'}"), "compatibility.my_client: unknown field"),
+        (manifest_q(r",'compatibility':{'platforms':['macos']}"), "compatibility.platforms[0]: expected \"darwin\""),
+        (manifest_q(r",'compatibility':{'runtimes':{'ruby':'3'}}"), "compatibility.runtimes.ruby: unknown field"),
+        (manifest_q(r",'user_config':[]"), "user_config: expected an object"),
+        (manifest_q(r",'user_config':{'k':{'type':'int','title':'t','description':'d'}}"), "user_config.k.type: expected"),
+        (manifest_q(r",'user_config':{'k':{'type':'file'}}"), "user_config.k.title: required field is missing"),
+        (
+            manifest_q(r",'user_config':{'k':{'type':'number','title':'t','description':'d','max':1e400}}"),
+            "user_config.k.max: expected a finite number",
+        ),
+        (
+            manifest_q(r",'user_config':{'k':{'type':'string','title':'t','description':'d','default':{}}}"),
+            "user_config.k.default: expected a string, number, boolean or array of strings",
+        ),
+        (
+            manifest_q(r",'user_config':{'k':{'type':'string','title':'t','description':'d','default':[1]}}"),
+            "user_config.k.default[0]: expected a string",
+        ),
+        (manifest_q(r",'icons':[{'src':'a','size':'16'}]"), "icons[0].size: expected WIDTHxHEIGHT"),
+        (manifest_q(r",'icons':[{'src':'a','size':'16x16x16'}]"), "icons[0].size: expected WIDTHxHEIGHT"),
+        (manifest_q(r",'icons':[{'src':'a','size':'1x1','theme':''}]"), "icons[0].theme: expected a non-empty string"),
+        (manifest_q(r",'icons':[{'size':'1x1'}]"), "icons[0].src: required field is missing"),
+        (manifest_q(r",'localization':{'resources':'r.json','default_locale':'en'}"), "localization.resources: expected"),
+        (manifest_q(r",'localization':{'resources':'${locale}','default_locale':'e'}"), "localization.default_locale"),
+        (manifest_q(r",'localization':{'resources':'${locale}'}"), "localization.default_locale: required field is missing"),
+        (manifest_q(r",'_meta':{'a':1}"), "_meta.a: expected an object"),
+        (manifest_q(r",'name':'other'"), "name: duplicate key"),
+        (manifest_q(",'_meta':{'a.b':{'x':[{'k':1,'\\u006b':2}]}}"), "_meta.a.b.x[0].k: duplicate key"),
+    ])
+    assert misses == []
+}
+
+test "manifest: required members" {
+    let message = manifest_error(manifest_q(r"{'manifest_version':'0.3'}"))
+    for name in ["name", "version", "description", "author", "server"] {
+        assert message.contains("$name: required field is missing")
+    }
+    let server = manifest_error(manifest_sample("0.3", "{}", ""))
+    for name in ["type", "entry_point", "mcp_config"] {
+        assert server.contains("server.$name: required field is missing")
+    }
+}
+
+test "manifest: fields arrive with their versions" {
+    let cases: Vec<(str, u64)> = [
+        (manifest_q(r",'privacy_policies':[]"), 2),
+        (manifest_q(r",'icons':[]"), 3),
+        (manifest_q(r",'localization':{'resources':'${locale}','default_locale':'en'}"), 3),
+        (manifest_q(r",'_meta':{}"), 3),
+    ]
+    for case in cases {
+        for minor in 1..=4 {
+            let message = manifest_error(manifest_sample("0.$minor", manifest_test_server(), case.0))
+            assert message.is_empty() == (minor >= case.1)
+        }
+    }
+}
+
+test "manifest: uv needs 0.4 and, like the other types, mcp_config" {
+    let server = manifest_q(r"{'type':'uv','entry_point':'src/server.py','mcp_config':{'command':'uv'}}")
+    assert parse_manifest(manifest_sample("0.4", server, ""))?.server_type == "uv"
+    let old = manifest_error(manifest_sample("0.3", server, ""))
+    assert old.contains(manifest_q(r"server.type: expected one of 'node', 'python', 'binary'"))
+
+    let bare = manifest_q(r"{'type':'uv','entry_point':'src/server.py'}")
+    assert manifest_error(manifest_sample("0.4", bare, "")) == "server.mcp_config: required field is missing"
+}
+
+test "manifest: versions and documents that are refused" {
+    for text in [
+        "",
+        "[]",
+        "null",
+        "{}",
+        "{\"manifest_version\":0.3}",
+        "{\"manifest_version\":\"0.5\"}",
+        "{\"manifest_version\":\"1.0\"}",
+        "{\"dxt_version\":\"0.0\"}",
+        "{} {}",
+        "// comment\n{}",
+    ] {
+        assert !manifest_error(text).is_empty()
+    }
+    assert manifest_error("{\"manifest_version\":\"0.5\"}").contains("manifest_version: missing or unsupported")
+}
+
+test "manifest: dxt_version alone selects the version" {
+    let text = manifest_with("").replace("manifest_version", "dxt_version")
+    assert parse_manifest(text)?.manifest_version == "0.3"
+}
+
+test "manifest: the number of reported problems is limited" {
+    let extra = ""
+    for i in 0..100 { extra.push(",\"x$i\":0") }
+    assert manifest_error(manifest_with(extra)).split("\n").len() == 32
+}
+
+test "manifest: hostile keys are quoted and cut short" {
+    let message = manifest_error(manifest_with(manifest_q(",'\\u001b[31m':1")))
+    assert message.contains(manifest_q("['\\u001b[31m']"))
+    let long = "k".repeat(10000)
+    assert manifest_error(manifest_with(",\"$long\":1")).len() < 200
+}
+
+test "manifest: email addresses" {
+    for good in ["a@b.co", "first.last+tag@sub-domain.example.org", "o'brien@example.ie", "_@9.io"] {
+        assert manifest_is_email(good)
+    }
+    for bad in [
+        "",
+        "a",
+        "a@b",
+        "@b.co",
+        "a@",
+        "a@@b.co",
+        ".a@b.co",
+        "a.@b.co",
+        "a..b@c.co",
+        "a@-b.co",
+        "a@b.c",
+        "a@b.c0",
+        "a b@c.co",
+        "é@b.co",
+    ] {
+        assert !manifest_is_email(bad)
+    }
+}
+
+test "manifest: starters" {
+    for case in [("node", "0.3"), ("python", "0.3"), ("binary", "0.3"), ("uv", "0.4")] {
+        let text = init_manifest("demo", case.0, "me")?
+        assert text.starts_with("{\n  \"manifest_version\": \"${case.1}\",\n")
+        assert text.ends_with("}\n")
+        let m = parse_manifest(text)?
+        assert m.server_type == case.0
+        assert m.name == "demo"
+        assert m.author_name == "me"
+    }
+    let python = init_manifest("demo", "python", "me")?
+    assert python.contains(r"${__dirname}/server/lib")
+    assert python.contains(r"${__dirname}/server/main.py")
+}
+
+test "manifest: starters refuse blank names and unknown kinds" {
+    for case in [("", "node", "me"), (" \t", "node", "me"), ("demo", "node", " "), ("demo", "Node", "me")] {
+        let failed = try { let _text = init_manifest(case.0, case.1, case.2)?; false } catch {
+            Error { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "manifest property: starters keep any name and author" {
+    verify.property(seed: 1, trials: 300) { mut t =>
+        let name = "n${t.utf8(24)}n"
+        let author = "\"\\$$${t.utf8(24)}}"
+        let kinds = ["node", "python", "binary", "uv"]
+        let kind = kinds[t.pick(4)].clone()
+        try {
+            let m = parse_manifest(init_manifest(name, kind, author)?)?
+            m.name == name && m.author_name == author && m.server_type == kind
+        } catch {
+            Error { .. } => false
+        }
+    }
+}
+
+test "manifest property: no cut-off document is accepted" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let text = manifest_with(manifest_q(r",'keywords':['é☃'],'_meta':{'a':{'b':[1.5e3,null]}}"))
+        let end = text.floor_char_boundary(t.pick(text.len()))
+        !manifest_error(text[0..end]).is_empty()
+    }
+}
+
+test "manifest property: damaged documents fail cleanly or parse" {
+    verify.property(seed: 3, trials: 600) { mut t =>
+        let text = manifest_with(manifest_q(r",'user_config':{'a':{'type':'string','title':'t','description':'d'}}"))
+        let pieces = ["{", "}", "[", "]", "\"", ":", ",", "\\", "0", "null", " ", "é", "$", "1e999"]
+        for _ in 0..1 + t.pick(3) {
+            let at = text.floor_char_boundary(t.pick(text.len()))
+            let rest = text.floor_char_boundary(std.num.min(at + t.pick(8), text.len()))
+            let piece = pieces[t.pick(pieces.len())].clone()
+            text = "${text[0..at]}$piece${text[rest..text.len()]}"
+        }
+        try { !parse_manifest(text)?.manifest_version.is_empty() } catch {
+            Error { message } => !message.is_empty()
+        }
+    }
+}
+
+test "manifest property: unknown top-level members are refused" {
+    verify.property(seed: 4, trials: 200) { mut t =>
+        let version = 1 + t.pick(4)
+        // No schema field starts with "x".
+        let key = "x${t.utf8(12)}"
+        let member = std.bytes.Bytes.new()
+        std.json.push_str(mut member, key)
+        let quoted = member.to_str() catch { std.Malformed { .. } => "\"x\"" }
+        let text = manifest_sample("0.$version", manifest_test_server(), ",$quoted:null")
+        manifest_error(text).contains("unknown field for manifest version 0.$version")
+    }
+}
+
+test "manifest property: sizes are two runs of digits" {
+    verify.property(seed: 5, trials: 200) { mut t =>
+        let width = t.draw<u64>()
+        let height = t.draw<u64>()
+        manifest_is_size("${width}x$height") && !manifest_is_size("${width}x") && !manifest_is_size("x$height")
+            && !manifest_is_size("${width}x${height}x1")
+    }
+}

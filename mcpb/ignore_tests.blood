@@ -1,0 +1,107 @@
+namespace mcpb
+
+priv fn rules(text: str) -> Ignore {
+    let ignore = Ignore.new()
+    ignore.add(text)
+    ignore
+}
+
+test "default exclusions match the reference tool and keep production dependencies" {
+    let ignore = Ignore.defaults()
+    for path in [
+        ".DS_Store", "a/b/Thumbs.db", ".git/config", "sub/.gitignore", ".mcpbignore", "logs/debug.log",
+        ".env", ".env.production", "node_modules/.bin/tsc", "node_modules/.cache/x", "dist/a.js.map",
+        "package-lock.json", "yarn.lock", "old.mcpb", "types/a.d.ts", "tsconfig.json", ".pnp.cjs", "THUMBS.DB",
+    ] {
+        assert ignore.excludes_file(path)
+    }
+    for path in [
+        "manifest.json", "server/index.js", "node_modules/dep/index.js", "package.json", "a/node_modules/.bin/x",
+        "env", "catalog", "git/readme",
+    ] {
+        assert !ignore.excludes_file(path)
+    }
+}
+
+test "ignore files skip blanks and comments and trim lines" {
+    let ignore = rules("  # comment\r\n\r\n  *.tmp  \r\n\\#literal\n")
+    assert ignore.excludes_file("x.tmp")
+    assert ignore.excludes_file("#literal")
+    assert !ignore.excludes_file("# comment")
+}
+
+test "negation: the last match wins, but not below an excluded directory" {
+    let ignore = rules("*.log\n!important.log")
+    assert ignore.excludes_file("debug.log")
+    assert !ignore.excludes_file("deep/important.log")
+    let contents = rules("temp/*\n!temp/important.txt")
+    assert contents.excludes_file("temp/debug.txt")
+    assert !contents.excludes_file("temp/important.txt")
+    let directory = rules("temp/\n!temp/important.txt")
+    assert directory.excludes_file("temp/important.txt")
+    let reinclude = rules("tests/*\n!tests/critical/")
+    assert reinclude.excludes_file("tests/unit/test.js")
+    assert !reinclude.excludes_file("tests/critical/test.js")
+}
+
+test "directory patterns, anchoring and wildcards" {
+    let dirs = rules("build/")
+    assert dirs.excludes("build", true)
+    assert !dirs.excludes("build", false)
+    assert dirs.excludes_file("src/build/out")
+    let anchored = rules("/top\ndocs/*.md")
+    assert anchored.excludes_file("top")
+    assert !anchored.excludes_file("a/top")
+    assert anchored.excludes_file("docs/a.md")
+    assert !anchored.excludes_file("docs/sub/a.md")
+    assert !anchored.excludes_file("x/docs/a.md")
+    let deep = rules("a/**/b\nc/**\n**/d")
+    assert deep.excludes_file("a/b")
+    assert deep.excludes_file("a/x/y/b")
+    assert deep.excludes_file("c/x")
+    assert !deep.excludes("c", true)
+    assert deep.excludes_file("x/y/d")
+    let classes = rules("v?.txt\nf[0-9].c\ng[!a].c\n[unclosed")
+    assert classes.excludes_file("v1.txt")
+    assert !classes.excludes_file("v12.txt")
+    assert classes.excludes_file("vé.txt")
+    assert classes.excludes_file("f7.c")
+    assert !classes.excludes_file("fx.c")
+    assert classes.excludes_file("gb.c")
+    assert !classes.excludes_file("ga.c")
+    assert classes.excludes_file("[unclosed")
+}
+
+test "property: a literal path excludes exactly itself and a star covers any name" {
+    verify.property(seed: 11, trials: 200) { mut t =>
+        let name = draw_name(mut t)
+        let other = draw_name(mut t)
+        let ignore = rules("/$name")
+        let stars = rules("*")
+        ignore.excludes_file(name) && ignore.excludes_file(other) == (other == name)
+            && stars.excludes_file("$name/$other")
+    }
+}
+
+test "property: an unanchored name matches at any depth and negating it undoes it" {
+    verify.property(seed: 12, trials: 200) { mut t =>
+        let dir = draw_name(mut t)
+        let name = draw_name(mut t)
+        let path = "$dir/$name"
+        let ignore = rules(name)
+        let excluded = ignore.excludes_file(path)
+        ignore.add("!$name")
+        excluded && !ignore.excludes_file(path)
+    }
+}
+
+// Short names over a small alphabet, so that collisions happen.
+priv fn draw_name(mut t: std.Tape) -> str {
+    let alphabet = "abcxyz_"
+    let name = ""
+    for _ in 0..1 + t.pick(3) {
+        let at = t.pick(alphabet.len())
+        name.push(alphabet[at..at + 1].clone())
+    }
+    name
+}

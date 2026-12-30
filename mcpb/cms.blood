@@ -1,0 +1,466 @@
+/// Detached CMS (RFC 5652) `SignedData`, the subset MCPB signatures use: DER encoding of one signer
+/// and strict parsing of it. X.509 certificates, private keys and every signature operation come
+/// from Blood's first-party `tls` package. Early pre-alpha, unaudited cryptography: not for
+/// production.
+namespace mcpb
+
+// OBJECT IDENTIFIER contents.
+priv const CMS_OID_DATA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01]
+priv const CMS_OID_SIGNED_DATA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02]
+priv const CMS_OID_CONTENT_TYPE: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03]
+priv const CMS_OID_MESSAGE_DIGEST: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04]
+priv const CMS_OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+priv const CMS_OID_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+priv const CMS_OID_SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+priv const CMS_OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+priv const CMS_OID_MGF1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
+priv const CMS_OID_RSA_PSS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+priv const CMS_OID_RSA_SHA256: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
+priv const CMS_OID_RSA_SHA384: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]
+priv const CMS_OID_RSA_SHA512: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
+priv const CMS_OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const CMS_OID_ECDSA_SHA384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
+priv const CMS_OID_ECDSA_SHA512: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04]
+
+// DER identifier octets.
+priv const CMS_INTEGER: u8 = 0x02
+priv const CMS_OCTET_STRING: u8 = 0x04
+priv const CMS_NULL: u8 = 0x05
+priv const CMS_OID: u8 = 0x06
+priv const CMS_SEQUENCE: u8 = 0x30
+priv const CMS_SET: u8 = 0x31
+priv const CMS_CONTEXT_0: u8 = 0xa0
+priv const CMS_CONTEXT_1: u8 = 0xa1
+priv const CMS_CONTEXT_2: u8 = 0xa2
+priv const CMS_CONTEXT_3: u8 = 0xa3
+
+priv fn cms_fail(message: str) -> Error { Error { message: message.clone() } }
+
+/// The bytes a DER span covers. The span must come from a reader over `src`.
+priv fn cms_span(src: [u8], s: std.bytes.Span) -> [u8] {
+    src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}
+
+/// Appends one DER value: identifier octet, minimal definite length, contents.
+priv fn cms_put(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    if body.len < 0x80 {
+        out.push_byte(body.len.to_u8())
+    } else {
+        let count: u64 = 1
+        while count < 8 && (body.len >> (8 * count)) != 0 { count += 1 }
+        out.push_byte(0x80 | count.to_u8())
+        for i in 0..count { out.push_byte(((body.len >> (8 * (count - 1 - i))) & 0xff).to_u8()) }
+    }
+    out.push_bytes(body)
+}
+
+priv fn cms_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 6)
+    cms_put(mut out, tag, body)
+    out.into_vec()
+}
+
+/// `SEQUENCE { OID, parameters }`, `params` being zero or more encoded values.
+priv fn cms_algorithm(oid: [u8], params: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    cms_put(mut body, CMS_OID, oid)
+    body.push_bytes(params)
+    cms_tlv(CMS_SEQUENCE, body.view_of())
+}
+
+priv fn cms_digest_oid(hash: tls.HashAlg) -> [u8; 9] {
+    match hash {
+        .Sha256 => CMS_OID_SHA256
+        .Sha384 => CMS_OID_SHA384
+        .Sha512 => CMS_OID_SHA512
+    }
+}
+
+priv fn cms_digest(hash: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(hash.len(), 0u8)
+    tls.hash_into(hash, data, mut out.items.slice_mut(0, hash.len()))
+    out
+}
+
+/// The `signatureAlgorithm` this package writes for a signature scheme. SHA-2 digest and ECDSA
+/// identifiers carry no parameters (RFC 5754 §2, §3.3); RSA-PSS spells out SHA-256, MGF1 with
+/// SHA-256 and a 32-byte salt, because its defaults are SHA-1 (RFC 4055 §3.1).
+priv fn cms_signature_algorithm(scheme: tls.SigScheme) -> Vec<u8> fails { Error } {
+    match scheme {
+        .EcdsaP256Sha256 => cms_algorithm(CMS_OID_ECDSA_SHA256, [])
+        .EcdsaP384Sha384 => cms_algorithm(CMS_OID_ECDSA_SHA384, [])
+        .RsaPssRsaeSha256 => {
+            let sha = cms_algorithm(CMS_OID_SHA256, [])
+            let mgf = cms_algorithm(CMS_OID_MGF1, sha.view_of())
+            let params = std.bytes.Bytes.new()
+            cms_put(mut params, CMS_CONTEXT_0, sha.view_of())
+            cms_put(mut params, CMS_CONTEXT_1, mgf.view_of())
+            cms_put(mut params, CMS_CONTEXT_2, [CMS_INTEGER, 1, 32])
+            cms_algorithm(CMS_OID_RSA_PSS, cms_tlv(CMS_SEQUENCE, params.view_of()).view_of())
+        }
+        _ => fail cms_fail("unsupported signing key: use RSA, ECDSA P-256 or ECDSA P-384")
+    }
+}
+
+/// The message digest a signing scheme pairs with.
+priv fn cms_scheme_hash(scheme: tls.SigScheme) -> tls.HashAlg {
+    match scheme {
+        .EcdsaP384Sha384 => tls.HashAlg.Sha384
+        _ => tls.HashAlg.Sha256
+    }
+}
+
+/// The signed attributes of `content`, without their outer tag: `contentType` then
+/// `messageDigest`, which is also their DER `SET OF` order (the first is the shorter encoding).
+priv fn cms_attributes(hash: tls.HashAlg, content: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+
+    let content_type = std.bytes.Bytes.new()
+    cms_put(mut content_type, CMS_OID, CMS_OID_CONTENT_TYPE)
+    cms_put(mut content_type, CMS_SET, cms_tlv(CMS_OID, CMS_OID_DATA).view_of())
+    cms_put(mut out, CMS_SEQUENCE, content_type.view_of())
+
+    let message_digest = std.bytes.Bytes.new()
+    cms_put(mut message_digest, CMS_OID, CMS_OID_MESSAGE_DIGEST)
+    let value = cms_tlv(CMS_OCTET_STRING, cms_digest(hash, content).view_of())
+    cms_put(mut message_digest, CMS_SET, value.view_of())
+    cms_put(mut out, CMS_SEQUENCE, message_digest.view_of())
+
+    out.into_vec()
+}
+
+/// The two parts of a certificate that name it in a `SignerInfo`.
+@derive(Copy)
+priv struct CmsCertId { issuer: std.bytes.Span, serial: std.bytes.Span }
+
+/// Reads `issuer` (the whole Name) and `serialNumber` (INTEGER contents) from a certificate.
+priv fn cms_cert_id(der: [u8]) -> CmsCertId fails { tls.BadDer } {
+    if der.len > 0xffffffff { fail tls.BadDer { at: 0 } }
+    let top = tls.DerReader.new(der)
+    let whole = top.expect(der, CMS_SEQUENCE)?
+    top.finish()?
+    let outer = top.enter(whole)?
+    let tbs_item = outer.expect(der, CMS_SEQUENCE)?
+    let tbs = outer.enter(tbs_item)?
+    if tbs.peek(der) is .Some(tag) && tag == CMS_CONTEXT_0 { let _ = tbs.next(der)? }
+    let serial = tls.der_int(der, tbs.expect(der, CMS_INTEGER)?)?
+    let _ = tbs.expect(der, CMS_SEQUENCE)?
+    let issuer = tbs.expect(der, CMS_SEQUENCE)?
+    CmsCertId { issuer: issuer.whole, serial }
+}
+
+/// Encodes a detached `SignedData` over `content`, signed by the first certificate of `chain`.
+/// Certificates keep their order, signer first. Signatures are deterministic.
+priv fn cms_sign(content: [u8], cert_pem: str, key_pem: str) -> Vec<u8> fails { Error } {
+    let chain = try { tls.cfg_chain_pem(cert_pem)? } catch {
+        err => fail cms_fail("invalid certificate PEM: $err")
+    }
+    let leaf: [u8] = chain[0].view_of()
+    let id = try { cms_cert_id(leaf)? } catch { tls.BadDer { .. } => fail cms_fail("invalid signer certificate") }
+    let cert = try { tls.Cert.parse_anchor(leaf)? } catch {
+        tls.CertRejected { fault, .. } => fail cms_fail("signer certificate rejected: $fault")
+    }
+    let key = try { tls.ServerKey.from_pem(key_pem)? } catch {
+        err => fail cms_fail("invalid private key PEM: $err")
+    }
+    if !key.matches(cert.key, leaf) {
+        key.wipe()
+        fail cms_fail("private key does not match the signer certificate")
+    }
+    let scheme = key.scheme()
+    let hash = cms_scheme_hash(scheme)
+    let attributes = cms_attributes(hash, content)
+    let signature_result = try key.sign(cms_tlv(CMS_SET, attributes.view_of()).view_of())
+    key.wipe()
+    let signature = match signature_result {
+        .Ok(value) => value
+        .Err(_) => fail cms_fail("signing failed")
+    }
+    let signature_algorithm = cms_signature_algorithm(scheme)?
+    let digest_algorithm = cms_algorithm(cms_digest_oid(hash), [])
+
+    let signer = std.bytes.Bytes.new()
+    cms_put(mut signer, CMS_INTEGER, [1])
+    let sid = std.bytes.Bytes.new()
+    sid.push_bytes(cms_span(leaf, id.issuer))
+    cms_put(mut sid, CMS_INTEGER, cms_span(leaf, id.serial))
+    cms_put(mut signer, CMS_SEQUENCE, sid.view_of())
+    signer.push_bytes(digest_algorithm.view_of())
+    cms_put(mut signer, CMS_CONTEXT_0, attributes.view_of())
+    signer.push_bytes(signature_algorithm.view_of())
+    cms_put(mut signer, CMS_OCTET_STRING, signature.view_of())
+
+    let certificates = std.bytes.Bytes.new()
+    for item in chain { certificates.push_bytes(item.view_of()) }
+
+    let signed_data = std.bytes.Bytes.new()
+    cms_put(mut signed_data, CMS_INTEGER, [1])
+    cms_put(mut signed_data, CMS_SET, digest_algorithm.view_of())
+    cms_put(mut signed_data, CMS_SEQUENCE, cms_tlv(CMS_OID, CMS_OID_DATA).view_of())
+    cms_put(mut signed_data, CMS_CONTEXT_0, certificates.view_of())
+    cms_put(mut signed_data, CMS_SET, cms_tlv(CMS_SEQUENCE, signer.view_of()).view_of())
+
+    let content_info = std.bytes.Bytes.new()
+    cms_put(mut content_info, CMS_OID, CMS_OID_SIGNED_DATA)
+    cms_put(mut content_info, CMS_CONTEXT_0, cms_tlv(CMS_SEQUENCE, signed_data.view_of()).view_of())
+    cms_tlv(CMS_SEQUENCE, content_info.view_of())
+}
+
+/// An `AlgorithmIdentifier`: its OID contents and optional parameters.
+@derive(Copy)
+priv struct CmsAlgorithm { oid: std.bytes.Span, params: Option<tls.DerItem> }
+
+priv fn cms_read_algorithm(mut r: tls.DerReader, der: [u8]) -> CmsAlgorithm fails { tls.BadDer } {
+    let item = r.expect(der, CMS_SEQUENCE)?
+    let fields = r.enter(item)?
+    let oid = tls.der_oid(der, fields.expect(der, CMS_OID)?)?
+    let params: Option<tls.DerItem> = .None
+    if !fields.done() { params = .Some(fields.next(der)?) }
+    fields.finish()?
+    CmsAlgorithm { oid, params }
+}
+
+/// Whether parameters are absent or NULL, both of which RFC 5754 makes receivers accept.
+priv fn cms_no_params(der: [u8], params: Option<tls.DerItem>) -> bool {
+    match params {
+        .None => true
+        .Some(item) => item.tag == CMS_NULL && item.body.len == 0
+    }
+}
+
+priv fn cms_hash_of(der: [u8], alg: CmsAlgorithm) -> tls.HashAlg fails { Error } {
+    let oid: [u8] = cms_span(der, alg.oid)
+    let hash = if std.bytes.eq(oid, CMS_OID_SHA256) {
+        tls.HashAlg.Sha256
+    } else if std.bytes.eq(oid, CMS_OID_SHA384) {
+        tls.HashAlg.Sha384
+    } else if std.bytes.eq(oid, CMS_OID_SHA512) {
+        tls.HashAlg.Sha512
+    } else {
+        fail cms_fail("unsupported digest algorithm: use SHA-256, SHA-384 or SHA-512")
+    }
+    if !cms_no_params(der, alg.params) { fail cms_fail("unexpected digest algorithm parameters") }
+    hash
+}
+
+/// The hash named by `[n] EXPLICIT`-wrapped or bare `AlgorithmIdentifier`s inside RSA-PSS
+/// parameters. Requires SHA-256/384/512, MGF1 over the same hash, a salt as long as the hash and
+/// trailer 1, the only parameters `tls` verifies.
+priv fn cms_check_pss(der: [u8], params: tls.DerItem, hash: tls.HashAlg) fails { Error, tls.BadDer } {
+    let top = tls.DerReader.new(der)
+    if params.tag != CMS_SEQUENCE { fail cms_fail("invalid RSA-PSS parameters") }
+    // `params` is re-entered from a root cursor: its span is relative to `der`.
+    let fields = top.over(params.body)?
+
+    let wrap = fields.expect(der, CMS_CONTEXT_0)?
+    let inner = fields.enter(wrap)?
+    let digest = cms_read_algorithm(mut inner, der)?
+    inner.finish()?
+
+    let mgf_wrap = fields.expect(der, CMS_CONTEXT_1)?
+    let mgf_inner = fields.enter(mgf_wrap)?
+    let mgf = cms_read_algorithm(mut mgf_inner, der)?
+    mgf_inner.finish()?
+    let .Some(mgf_params) = mgf.params else { fail cms_fail("invalid RSA-PSS mask generation function") }
+    if !std.bytes.eq(cms_span(der, mgf.oid), CMS_OID_MGF1) || mgf_params.tag != CMS_SEQUENCE {
+        fail cms_fail("invalid RSA-PSS mask generation function")
+    }
+    let mgf_hash_fields = fields.over(mgf_params.body)?
+    let mgf_oid = tls.der_oid(der, mgf_hash_fields.expect(der, CMS_OID)?)?
+    if !mgf_hash_fields.done() {
+        let _ = mgf_hash_fields.expect(der, CMS_NULL)?
+    }
+    mgf_hash_fields.finish()?
+
+    let salt_wrap = fields.expect(der, CMS_CONTEXT_2)?
+    let salt_inner = fields.enter(salt_wrap)?
+    let salt = tls.der_u64(der, salt_inner.expect(der, CMS_INTEGER)?)?
+    salt_inner.finish()?
+    if !fields.done() {
+        let trailer_wrap = fields.expect(der, CMS_CONTEXT_3)?
+        let trailer_inner = fields.enter(trailer_wrap)?
+        if tls.der_u64(der, trailer_inner.expect(der, CMS_INTEGER)?)? != 1 { fail cms_fail("invalid RSA-PSS trailer") }
+        trailer_inner.finish()?
+    }
+    fields.finish()?
+
+    if cms_hash_of(der, digest)? != hash || !std.bytes.eq(cms_span(der, mgf_oid), cms_digest_oid(hash))
+        || salt != hash.len() {
+        fail cms_fail("unsupported RSA-PSS parameters")
+    }
+}
+
+/// Maps a `signatureAlgorithm` to a `tls` algorithm whose hash is the signer's digest algorithm.
+priv fn cms_signature_alg(der: [u8], alg: CmsAlgorithm, hash: tls.HashAlg) -> tls.SigAlg fails { Error, tls.BadDer } {
+    let oid: [u8] = cms_span(der, alg.oid)
+    if std.bytes.eq(oid, CMS_OID_RSA_PSS) {
+        let .Some(params) = alg.params else { fail cms_fail("missing RSA-PSS parameters") }
+        cms_check_pss(der, params, hash)?
+        return tls.SigAlg.RsaPss { hash }
+    }
+    if !cms_no_params(der, alg.params) { fail cms_fail("unexpected signature algorithm parameters") }
+    if std.bytes.eq(oid, CMS_OID_RSA) { return tls.SigAlg.RsaPkcs1 { hash } }
+    let (rsa, named) = if std.bytes.eq(oid, CMS_OID_RSA_SHA256) {
+        (true, tls.HashAlg.Sha256)
+    } else if std.bytes.eq(oid, CMS_OID_RSA_SHA384) {
+        (true, tls.HashAlg.Sha384)
+    } else if std.bytes.eq(oid, CMS_OID_RSA_SHA512) {
+        (true, tls.HashAlg.Sha512)
+    } else if std.bytes.eq(oid, CMS_OID_ECDSA_SHA256) {
+        (false, tls.HashAlg.Sha256)
+    } else if std.bytes.eq(oid, CMS_OID_ECDSA_SHA384) {
+        (false, tls.HashAlg.Sha384)
+    } else if std.bytes.eq(oid, CMS_OID_ECDSA_SHA512) {
+        (false, tls.HashAlg.Sha512)
+    } else {
+        fail cms_fail("unsupported signature algorithm")
+    }
+    if named != hash { fail cms_fail("signature and digest algorithms disagree") }
+    if rsa { tls.SigAlg.RsaPkcs1 { hash } } else { tls.SigAlg.Ecdsa { hash } }
+}
+
+/// Checks the signed attributes: exactly one `contentType` of `data` and exactly one
+/// `messageDigest`, returning the digest's contents. Other attributes are signed but ignored.
+priv fn cms_message_digest(
+    r: tls.DerReader, der: [u8], attributes: tls.DerItem,
+) -> std.bytes.Span fails { Error, tls.BadDer } {
+    let list = r.enter(attributes)?
+    let content_type = false
+    let digest: Option<std.bytes.Span> = .None
+    while !list.done() {
+        let attribute = list.expect(der, CMS_SEQUENCE)?
+        let fields = list.enter(attribute)?
+        let oid: [u8] = cms_span(der, tls.der_oid(der, fields.expect(der, CMS_OID)?)?)
+        let set = fields.expect(der, CMS_SET)?
+        fields.finish()?
+        if std.bytes.eq(oid, CMS_OID_CONTENT_TYPE) {
+            if content_type { fail cms_fail("duplicate contentType attribute") }
+            let values = fields.enter(set)?
+            let value = tls.der_oid(der, values.expect(der, CMS_OID)?)?
+            values.finish()?
+            if !std.bytes.eq(cms_span(der, value), CMS_OID_DATA) { fail cms_fail("signed content type is not data") }
+            content_type = true
+        } else if std.bytes.eq(oid, CMS_OID_MESSAGE_DIGEST) {
+            if digest is .Some(_) { fail cms_fail("duplicate messageDigest attribute") }
+            let values = fields.enter(set)?
+            let value = values.expect(der, CMS_OCTET_STRING)?
+            values.finish()?
+            digest = .Some(value.body)
+        }
+    }
+    if !content_type { fail cms_fail("missing contentType attribute") }
+    let .Some(found) = digest else { fail cms_fail("missing messageDigest attribute") }
+    found
+}
+
+/// The certificate in `certificates` named by `issuer` and `serial`.
+priv fn cms_find_signer(
+    der: [u8], certificates: Vec<std.bytes.Span>, issuer: std.bytes.Span, serial: std.bytes.Span,
+) -> std.bytes.Span fails { Error } {
+    for span in certificates {
+        let candidate: [u8] = cms_span(der, span)
+        let id = try { cms_cert_id(candidate)? } catch { tls.BadDer { .. } => fail cms_fail("invalid certificate") }
+        if std.bytes.eq(cms_span(candidate, id.issuer), cms_span(der, issuer))
+            && std.bytes.eq(cms_span(candidate, id.serial), cms_span(der, serial)) {
+            return span
+        }
+    }
+    fail cms_fail("signer certificate is not included in the signature")
+}
+
+priv fn cms_verify_signed(der: [u8], content: [u8]) -> str fails { Error, tls.BadDer } {
+    let top = tls.DerReader.new(der)
+    let content_info = top.expect(der, CMS_SEQUENCE)?
+    top.finish()?
+    let info = top.enter(content_info)?
+    let kind = tls.der_oid(der, info.expect(der, CMS_OID)?)?
+    if !std.bytes.eq(cms_span(der, kind), CMS_OID_SIGNED_DATA) { fail cms_fail("signature is not CMS SignedData") }
+    let wrap = info.expect(der, CMS_CONTEXT_0)?
+    info.finish()?
+    let explicit = info.enter(wrap)?
+    let signed_data = explicit.expect(der, CMS_SEQUENCE)?
+    explicit.finish()?
+
+    let fields = explicit.enter(signed_data)?
+    let version = tls.der_u64(der, fields.expect(der, CMS_INTEGER)?)?
+    if version < 1 || version > 5 { fail cms_fail("unsupported SignedData version") }
+    let _ = fields.expect(der, CMS_SET)?
+
+    let encapsulated = fields.expect(der, CMS_SEQUENCE)?
+    let encapsulated_fields = fields.enter(encapsulated)?
+    let content_type = tls.der_oid(der, encapsulated_fields.expect(der, CMS_OID)?)?
+    if !std.bytes.eq(cms_span(der, content_type), CMS_OID_DATA) {
+        fail cms_fail("encapsulated content type is not data")
+    }
+    if !encapsulated_fields.done() { fail cms_fail("signature is not detached") }
+
+    let certificates: Vec<std.bytes.Span> = []
+    if fields.peek(der) is .Some(tag) && tag == CMS_CONTEXT_0 {
+        let set = fields.next(der)?
+        let items = fields.enter(set)?
+        while !items.done() {
+            let item = items.next(der)?
+            // Other CertificateChoices are context-tagged; only X.509 certificates can sign here.
+            if item.tag == CMS_SEQUENCE { certificates.push(item.whole) }
+        }
+    }
+    if fields.peek(der) is .Some(tag) && tag == CMS_CONTEXT_1 { let _ = fields.next(der)? } // CRLs are not consulted
+
+    let signers = fields.expect(der, CMS_SET)?
+    fields.finish()?
+    let signer_list = fields.enter(signers)?
+    if signer_list.done() { fail cms_fail("signature has no signer") }
+    let signer_item = signer_list.expect(der, CMS_SEQUENCE)?
+    if !signer_list.done() { fail cms_fail("signature has more than one signer") }
+
+    let signer = signer_list.enter(signer_item)?
+    if tls.der_u64(der, signer.expect(der, CMS_INTEGER)?)? != 1 {
+        fail cms_fail("signer must be identified by issuer and serial number")
+    }
+    let sid = signer.expect(der, CMS_SEQUENCE)?
+    let sid_fields = signer.enter(sid)?
+    let issuer = sid_fields.expect(der, CMS_SEQUENCE)?
+    let serial = tls.der_int(der, sid_fields.expect(der, CMS_INTEGER)?)?
+    sid_fields.finish()?
+    let hash = cms_hash_of(der, cms_read_algorithm(mut signer, der)?)?
+    if !(signer.peek(der) is .Some(CMS_CONTEXT_0)) { fail cms_fail("signature has no signed attributes") }
+    let attributes = signer.next(der)?
+    let signature_algorithm = cms_signature_alg(der, cms_read_algorithm(mut signer, der)?, hash)?
+    let signature = signer.expect(der, CMS_OCTET_STRING)?
+    if signer.peek(der) is .Some(tag) && tag == CMS_CONTEXT_1 { let _ = signer.next(der)? } // unsigned attributes
+    signer.finish()?
+
+    let claimed = cms_message_digest(signer, der, attributes)?
+    if !std.bytes.eq(cms_span(der, claimed), cms_digest(hash, content).view_of()) {
+        fail cms_fail("content does not match the signed message digest")
+    }
+
+    let signer_cert: [u8] = cms_span(der, cms_find_signer(der, certificates, issuer.whole, serial)?)
+    let cert = try { tls.Cert.parse_anchor(signer_cert)? } catch {
+        tls.CertRejected { fault, .. } => fail cms_fail("signer certificate rejected: $fault")
+    }
+    // The signature covers the attributes' DER under the SET tag, not the implicit [0] (§5.4).
+    let signed = std.bytes.Bytes.with_capacity(attributes.whole.len.to_u64())
+    signed.push_byte(CMS_SET)
+    signed.push_bytes(cms_span(der, attributes.whole)[1..attributes.whole.len.to_u64()])
+    try {
+        let value: [u8] = cms_span(der, signature.body)
+        tls.verify_signature(signature_algorithm, cert.key, signer_cert, signed.view_of(), value)?
+    } catch {
+        tls.BadSignature { .. } => fail cms_fail("signature verification failed")
+    }
+    // The fingerprint: lowercase hex SHA-256 of the whole certificate.
+    std.enc.hex_str(std.crypto.sha256(signer_cert))
+}
+
+/// Verifies a detached `SignedData` over `content` and returns the signer certificate's
+/// fingerprint. Integrity only: the certificate's chain, validity period, usage and revocation
+/// are not examined.
+priv fn cms_verify(der: [u8], content: [u8]) -> str fails { Error } {
+    if der.len > 0xffffffff { fail cms_fail("signature is too large") }
+    try { cms_verify_signed(der, content)? } catch {
+        tls.BadDer { at } => fail cms_fail("malformed signature DER at offset $at")
+        Error { message } => fail Error { message }
+    }
+}

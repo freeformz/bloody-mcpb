@@ -1,0 +1,153 @@
+namespace bmcpb
+
+priv fn init(dir: str, kind: ServerKind, name: Option<str>, author: str, force: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { mcpb.Error, std.sys.IoError }
+{
+    let chosen = match name {
+        .Some(given) => given
+        .None => directory_name(dir)?
+    }
+    let manifest = mcpb.init_manifest(chosen, kind_name(kind), author)?
+    // Refuses a name or author the library itself would reject, before touching the filesystem.
+    let _ = mcpb.parse_manifest(manifest)?
+    make_directory(dir)?
+    let path = std.path.join(dir, "manifest.json")
+    write_output(path, std.bytes.of_str(manifest), force)?
+    say("wrote $path")?
+}
+
+priv fn validate(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { mcpb.Error, std.sys.IoError } {
+    let target = if is_directory(path)? { std.path.join(path, "manifest.json") } else { path }
+    let data = read_bounded(target, MAX_INPUT_BYTES)?
+    if !looks_like_zip(data.view_of()) {
+        if data.len() > mcpb.MAX_METADATA_BYTES { fail mcpb.Error { message: "$target: manifest is too large" } }
+        let manifest = mcpb.parse_manifest(utf8(target, data.view_of())?)?
+        say("valid manifest: ${manifest.name} ${manifest.version}")?
+        return
+    }
+    let size = mcpb.unsigned_size(data.view_of())?
+    let manifest = mcpb.inspect(data.view_of()[0..size])?
+    say("valid bundle: ${manifest.name} ${manifest.version}")?
+    if size != data.len() { note_unchecked_signature() }
+}
+
+priv fn pack(dir: str, output: Option<str>, force: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { mcpb.Error, std.sys.IoError }
+{
+    let target = match output {
+        .Some(path) => path
+        .None => "${directory_name(dir)?}.mcpb"
+    }
+    ensure_writable(target, force)?
+    // `pack` leaves `*.mcpb` files out. Any other file being replaced inside the directory would be packed into
+    // its own replacement.
+    if force && !target.ends_with(".mcpb") && exists(target)? && is_inside(target, dir)? {
+        fail mcpb.Error { message: "$target is inside $dir and would be packed into itself; remove it first" }
+    }
+    let data = mcpb.pack(dir)?
+    let manifest = mcpb.inspect(data)?
+    write_output(target, data, force)?
+    say("packed ${manifest.name} ${manifest.version} into $target (${data.len()} bytes)")?
+}
+
+priv fn unpack(bundle: str, dir: Option<str>)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { mcpb.Error, std.sys.IoError }
+{
+    let target = match dir {
+        .Some(path) => path
+        .None => bundle_stem(bundle)?
+    }
+    if exists(target)? { fail mcpb.Error { message: "$target already exists; unpack needs a new directory" } }
+    let data = read_bounded(bundle, MAX_INPUT_BYTES)?
+    let size = mcpb.unsigned_size(data.view_of())?
+    mcpb.unpack(data.view_of()[0..size], target)?
+    say("unpacked $bundle into $target")?
+    if size != data.len() { note_unchecked_signature() }
+}
+
+priv fn clean(input: str, output: str, force: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { mcpb.Error, std.sys.IoError }
+{
+    ensure_writable(output, force)?
+    let data = read_bounded(input, MAX_INPUT_BYTES)?
+    require_unsigned(input, data.view_of(), "is signed and cleaning would invalidate the signature")?
+    let cleaned = mcpb.clean(data.view_of())?
+    write_output(output, cleaned, force)?
+    say("cleaned $input into $output (${data.len()} -> ${cleaned.len()} bytes)")?
+}
+
+priv fn info(bundle: str) needs { std.sys.Fs, std.sys.Stdio } fails { mcpb.Error, std.sys.IoError } {
+    let data = read_bounded(bundle, MAX_INPUT_BYTES)?
+    let size = mcpb.unsigned_size(data.view_of())?
+    let manifest = mcpb.inspect(data.view_of()[0..size])?
+    let signature = if size == data.len() { "none" } else { "present, not checked (run `bmcpb verify`)" }
+    say("file: $bundle")?
+    say("size: ${data.len()} bytes")?
+    say("name: ${or_dash(manifest.name)}")?
+    say("display name: ${or_dash(manifest.display_name)}")?
+    say("version: ${or_dash(manifest.version)}")?
+    say("description: ${or_dash(manifest.description)}")?
+    say("author: ${or_dash(manifest.author_name)}")?
+    say("manifest version: ${or_dash(manifest.manifest_version)}")?
+    say("server type: ${or_dash(manifest.server_type)}")?
+    say("entry point: ${or_dash(manifest.entry_point)}")?
+    say("signature: $signature")?
+}
+
+/// The PEM files `sign` reads.
+priv struct KeyFiles { cert: str, key: str }
+
+priv fn sign(input: str, output: str, files: KeyFiles, force: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { mcpb.Error, std.sys.IoError }
+{
+    warn_crypto()
+    ensure_writable(output, force)?
+    let data = read_bounded(input, MAX_INPUT_BYTES)?
+    require_unsigned(input, data.view_of(), "is already signed")?
+    // Never put a signature on a bundle the library cannot read.
+    let _ = mcpb.inspect(data.view_of())?
+    let cert_pem = read_pem(files.cert)?
+    let key_pem = read_pem(files.key)?
+    let signed = mcpb.sign(data.view_of(), cert_pem, key_pem)?
+    // Never publish a signature that does not verify, such as one made with another certificate's key.
+    let fingerprint = mcpb.verify_signature(signed)?
+    write_output(output, signed, force)?
+    say("signed $input into $output")?
+    say("certificate SHA-256: $fingerprint")?
+}
+
+priv fn verify(bundle: str) needs { std.sys.Fs, std.sys.Stdio } fails { mcpb.Error, std.sys.IoError } {
+    warn_crypto()
+    let data = read_bounded(bundle, MAX_INPUT_BYTES)?
+    let fingerprint = mcpb.verify_signature(data.view_of())?
+    say("integrity: OK (trust NOT checked)")?
+    say("certificate SHA-256: $fingerprint")?
+}
+
+priv fn unsign(input: str, output: str, force: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { mcpb.Error, std.sys.IoError }
+{
+    warn_crypto()
+    ensure_writable(output, force)?
+    let data = read_bounded(input, MAX_INPUT_BYTES)?
+    let size = mcpb.unsigned_size(data.view_of())?
+    if size == data.len() { fail mcpb.Error { message: "$input is not signed" } }
+    write_output(output, data.view_of()[0..size], force)?
+    say("removed the signature from $input into $output")?
+}
+
+priv fn require_unsigned(path: str, data: [u8], why: str) fails { mcpb.Error } {
+    if mcpb.unsigned_size(data)? != data.len() {
+        fail mcpb.Error { message: "$path $why; run `bmcpb unsign` first" }
+    }
+}
+
+priv fn note_unchecked_signature() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("note: the bundle is signed; the signature was not checked (run `bmcpb verify`)")
+}

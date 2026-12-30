@@ -1,0 +1,57 @@
+# bloody-mcpb
+
+`bmcpb` builds, inspects and unpacks [MCP Bundles](https://github.com/modelcontextprotocol/mcpb).
+It's a native [Blood](https://github.com/anomalyco/blood) executable backed by a reusable
+[`mcpb` library](docs/library.md). Neither requires Node.js to work with bundles. Running the server
+inside a bundle may still require its own runtime.
+
+> **Experimental.** Bundle signatures use Blood's pre-alpha, **unaudited** cryptography.
+> Do not use it for production signing or trust decisions. `verify` checks signature integrity,
+> not the publisher's identity or certificate trust. See [signature limitations](docs/signatures.md).
+
+## Build
+
+Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Clang 16 or newer.
+From the repository root:
+
+```sh
+blood pkg fetch
+blood check
+blood test
+blood build -o bmcpb
+./bmcpb --help
+```
+
+## Make a bundle
+
+Start with an existing Node MCP server directory named `weather`:
+
+```sh
+./bmcpb init weather --type node --name weather --author 'Example Labs'
+# Edit weather/manifest.json to point at the server's actual entry point.
+./bmcpb validate weather
+./bmcpb pack weather weather.mcpb
+./bmcpb info weather.mcpb
+./bmcpb unpack weather.mcpb unpacked-weather
+```
+
+`init` writes a manifest, not a server. Include the files and dependencies the server needs.
+Review the directory before packing: keep credentials and signing keys **outside** it. Use a new
+output directory for extraction. Inspecting a manifest or unpacking a bundle never starts the server.
+
+## Compatibility
+
+The reference is [`@anthropic-ai/mcpb` 2.1.2](https://github.com/modelcontextprotocol/mcpb/tree/v2.1.2).
+The file formats, not the JavaScript API or command syntax, are the compatibility target.
+The upstream [manifest spec](https://github.com/modelcontextprotocol/mcpb/blob/v2.1.2/MANIFEST.md)
+labels **0.3** current; the [0.4 schema](https://github.com/modelcontextprotocol/mcpb/blob/v2.1.2/src/schemas/0.4.ts)
+is experimental and adds `uv` support.
+
+- [Command reference](docs/cli.md) · [Library usage](docs/library.md)
+- [Manifest versions](docs/manifest.md) · [Launch configuration](docs/config.md)
+- [Archive handling and exclusions](docs/archive.md) · [Signatures](docs/signatures.md)
+- [Testing and interoperability](docs/testing.md) · [Releases and supported platforms](docs/releasing.md)
+
+## License
+
+[Apache License, Version 2.0](LICENSE). Independent implementation, not affiliated with Anthropic or the MCP project.

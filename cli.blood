@@ -1,0 +1,147 @@
+namespace bmcpb
+
+/// Printed before every command that touches a signature.
+priv const CRYPTO_WARNING: str = "WARNING: Blood cryptography is pre-alpha and unaudited; not for production. Verification checks integrity only, not trust."
+
+/// The server types `init` can write a starter manifest for.
+@derive(cli.Value, std.Show, Copy)
+priv enum ServerKind { Node, Python, Binary, Uv }
+
+priv fn kind_name(kind: ServerKind) -> str {
+    match kind {
+        .Node => "node"
+        .Python => "python"
+        .Binary => "binary"
+        .Uv => "uv"
+    }
+}
+
+/// The `bmcpb` command line. The help of the program and of the signature commands repeats the caveats of
+/// [[CRYPTO_WARNING]].
+@derive(cli.Command)
+@cli.Command(
+    name: "bmcpb",
+    version: "bmcpb 0.1.0",
+    about: "Build, inspect and sign MCP Bundles (.mcpb)",
+    after_help: "Outputs are never overwritten without --force.\n\nWARNING: Blood cryptography is pre-alpha and unaudited; not for production. Verification checks integrity only, not trust.",
+)
+priv enum Command {
+    @cli.Command(help: "Write a starter manifest.json")
+    Init {
+        @cli.Command(positional: true, default: ".", help: "Extension directory, created if missing")
+        dir: str,
+        @cli.Command(short: "t", long: "type", value_name: "TYPE", default: "node", help: "Server type")
+        kind: ServerKind,
+        @cli.Command(short: "n", help: "Extension name [default: the directory's name]")
+        name: Option<str>,
+        @cli.Command(short: "a", default: "Unknown Author", help: "Author name")
+        author: str,
+        @cli.Command(short: "f", help: "Replace an existing manifest.json")
+        force: bool,
+    },
+    @cli.Command(help: "Check a manifest, an extension directory or a bundle")
+    Validate {
+        @cli.Command(positional: true, default: ".", help: "manifest.json, directory holding one, or bundle")
+        path: str,
+    },
+    @cli.Command(help: "Pack an extension directory into a bundle")
+    Pack {
+        @cli.Command(positional: true, default: ".", help: "Extension directory")
+        dir: str,
+        @cli.Command(positional: true, help: "Bundle to write [default: <directory name>.mcpb]")
+        output: Option<str>,
+        @cli.Command(short: "f", help: "Replace an existing OUTPUT")
+        force: bool,
+    },
+    @cli.Command(help: "Extract a bundle into a new directory")
+    Unpack {
+        @cli.Command(positional: true, help: "Bundle to extract")
+        bundle: str,
+        @cli.Command(positional: true, help: "Directory to create [default: the bundle's name without .mcpb]")
+        dir: Option<str>,
+    },
+    @cli.Command(help: "Write a minimized copy of an unsigned bundle")
+    Clean {
+        @cli.Command(positional: true, help: "Unsigned bundle to read")
+        input: str,
+        @cli.Command(positional: true, help: "Bundle to write")
+        output: str,
+        @cli.Command(short: "f", help: "Replace an existing OUTPUT")
+        force: bool,
+    },
+    @cli.Command(help: "Show what a bundle contains")
+    Info {
+        @cli.Command(positional: true, help: "Bundle to describe")
+        bundle: str,
+    },
+    @cli.Command(help: "Sign a copy of a bundle (WARNING: unaudited crypto, not for production)")
+    Sign {
+        @cli.Command(positional: true, help: "Unsigned bundle to read")
+        input: str,
+        @cli.Command(positional: true, help: "Signed bundle to write")
+        output: str,
+        @cli.Command(value_name: "FILE", help: "Signing certificate (PEM)")
+        cert: str,
+        @cli.Command(value_name: "FILE", help: "Private key of the certificate (PEM, unencrypted)")
+        key: str,
+        @cli.Command(short: "f", help: "Replace an existing OUTPUT")
+        force: bool,
+    },
+    @cli.Command(help: "Check signature integrity, not trust (WARNING: unaudited crypto)")
+    Verify {
+        @cli.Command(positional: true, help: "Signed bundle to check")
+        bundle: str,
+    },
+    @cli.Command(help: "Copy a bundle without its signature, which is not checked")
+    Unsign {
+        @cli.Command(positional: true, help: "Signed bundle to read")
+        input: str,
+        @cli.Command(positional: true, help: "Unsigned bundle to write")
+        output: str,
+        @cli.Command(short: "f", help: "Replace an existing OUTPUT")
+        force: bool,
+    },
+}
+
+/// Runs one command line (without the program's name) and answers the exit status.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let command = cli.parse<Command>(args)?
+        execute(command)?
+        0
+    } catch {
+        mcpb.Error { message } => {
+            std.sys.Stdio.eprintln("error: ${printable(message)}")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot write to standard output")
+            1
+        }
+        usage => cli.report(usage)
+    }
+}
+
+priv fn execute(command: Command) needs { std.sys.Fs, std.sys.Stdio } fails { mcpb.Error, std.sys.IoError } {
+    match command {
+        .Init { dir, kind, name, author, force } => init(dir, kind, name, author, force)?
+        .Validate { path } => validate(path)?
+        .Pack { dir, output, force } => pack(dir, output, force)?
+        .Unpack { bundle, dir } => unpack(bundle, dir)?
+        .Clean { input, output, force } => clean(input, output, force)?
+        .Info { bundle } => info(bundle)?
+        .Sign { input, output, cert, key, force } => {
+            sign(input, output, KeyFiles { cert: cert.clone(), key: key.clone() }, force)?
+        }
+        .Verify { bundle } => verify(bundle)?
+        .Unsign { input, output, force } => unsign(input, output, force)?
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${printable(line)}\n")?
+}
+
+priv fn warn_crypto() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(CRYPTO_WARNING)
+}

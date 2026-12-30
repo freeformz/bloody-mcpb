@@ -1,0 +1,10 @@
+/// The `bmcpb` command: build, inspect, sign and unpack MCP Bundles with the `mcpb` library.
+///
+/// WARNING: Blood cryptography is pre-alpha and unaudited, not for production. Signature
+/// verification checks integrity only, never who signed a bundle.
+namespace bmcpb
+
+/// Runs `bmcpb` on the process's command line. Exits 0 on success, 1 when a command fails and 2 on a usage error.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run(std.os.args())
+}
