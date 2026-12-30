@@ -20,7 +20,7 @@ pub fn validate_bundle(data: [u8]) -> Manifest fails { Error }
 - `unpack` extracts into a directory that must not exist yet, creating missing parents. It does not require a
   manifest.
 - `clean` validates the manifest and the icon, then repacks without excluded files and directory entries. The bundle's own
-  `.mcpbignore`, if it carries one, applies too.
+  `.mcpbignore`, if it carries one, applies too. It also [prunes npm development dependencies](pruning.md).
 - `inspect` returns the validated manifest without extracting anything.
 - `validate_directory` checks the manifest and local icon without walking the tree or applying exclusions.
 - `validate_bundle` checks what `inspect` does plus the icon. Only its PNG signature is read, not the whole icon.
@@ -85,7 +85,7 @@ stored when that is not smaller.
 - Ignore patterns are not fully compatible with git or the reference tool. POSIX classes such as `[[:alpha:]]` are
   not supported: the brackets are read as an ordinary set of characters, so the rule silently matches something else.
   `***` is read like `*`, within one path segment. Use `[a-z]`, `*` or `**` instead.
-- `clean` does not rewrite `manifest.json` or prune development dependencies from `node_modules`.
+- `clean` requires a valid manifest and preserves its contents. It does not attempt to repair invalid manifests.
 - Neither `pack` nor `clean` checks that the entry point or other files the manifest names, apart from `icon`, are
   present.
 - Empty directories are not packed, though `unpack` creates directory entries made by other tools.

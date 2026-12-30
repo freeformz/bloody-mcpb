@@ -98,6 +98,9 @@ is no `--force`. A signed bundle is unpacked without checking its signature, and
 
 ### `clean`, `sign`, `unsign`
 
+`clean` validates and recompresses the bundle, applying file exclusions and
+[conservative npm development dependency pruning](pruning.md). It preserves the manifest rather than trying to repair it.
+
 `clean` refuses a signed bundle instead of silently dropping the signature; `unsign` it first. `sign` refuses
 a bundle that is already signed or whose manifest does not validate, and writes nothing unless the new
 signature verifies. `unsign` does not check the signature it removes.

@@ -7,7 +7,8 @@ inside a bundle may still require its own runtime.
 
 > **Experimental.** Bundle signatures use Blood's pre-alpha, **unaudited** cryptography.
 > Do not use it for production signing or trust decisions. `verify` checks signature integrity,
-> not the publisher's identity or certificate trust. See [signature limitations](docs/signatures.md).
+> not the publisher's identity or certificate trust. The reference CLI's `verify` command does **not**
+> recognize these signatures. See [interoperability results](docs/signatures.md#interoperability).
 
 ## Install
 

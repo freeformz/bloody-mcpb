@@ -113,7 +113,9 @@ pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error } {
 /// Repack an unsigned bundle in the form [[pack]] writes: validate its manifest and icon, drop directory entries
 /// and every file excluded by [[Ignore.defaults]] or the bundle's own `.mcpbignore`, sort and recompress.
 ///
-/// Unlike the reference tool it neither rewrites `manifest.json` nor prunes development dependencies.
+/// Installed npm packages that only the root `package.json`'s `devDependencies` lead to are dropped too, when the
+/// `node_modules` layout is understood (see docs/pruning.md). Unlike the reference tool it does not rewrite
+/// `manifest.json`.
 pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
     let bundle = read_bundle(data, .Portable)?
     let ignore = Ignore.defaults()
@@ -132,6 +134,7 @@ pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
     if !icon.is_empty() && !kept.contains(icon.clone()) {
         fail Error { message: "icon file is not among the files kept in the bundle: $icon" }
     }
+    kept = prune_development(bundle, icon, move kept)?
     let archive = zip.Archive.new()
     for path in kept {
         let .Some(i) = bundle.archive.find(path) else { fail Error { message: "lost bundle entry: $path" } }

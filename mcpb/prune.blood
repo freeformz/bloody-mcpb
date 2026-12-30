@@ -1,0 +1,368 @@
+// Pruning of development dependencies for `clean`, from the bytes of the bundle alone. See docs/pruning.md.
+namespace mcpb
+
+priv const PACKAGE_JSON: str = "package.json"
+// Beyond any of these the tree is not analyzed, and nothing is pruned.
+priv const PRUNE_MAX_NESTING: u64 = 32
+priv const PRUNE_MAX_SEGMENTS: u64 = 64
+priv const PRUNE_MAX_DEPENDENCIES: u64 = 262_144
+priv const PRUNE_MAX_PACKAGE_JSON_BYTES: u64 = 67_108_864
+
+// Where a bundle file sits among the installed npm packages.
+priv struct PrunePlace {
+    // The package directories holding the file, outermost first; none for the extension's own files.
+    priv chain: Vec<str>
+    // Under a dot directory of `node_modules`, or a `node_modules` in a subdirectory of a package (test fixtures, say):
+    // a `package.json` here need not describe anything.
+    priv loose: bool
+}
+
+// The dependency names a `package.json` declares.
+priv struct PruneDeclared {
+    // `dependencies`, `optionalDependencies`, `peerDependencies` and bundled dependencies.
+    priv runtime: Vec<str>
+    // `devDependencies`, read for the root `package.json` only.
+    priv development: Vec<str>
+}
+
+// The installed packages and what they resolve to. Packages are numbered by their place in `dirs`.
+priv struct PruneTree {
+    // Sorted package directories.
+    priv dirs: Vec<str>
+    // For each package, the packages its dependencies resolve to.
+    priv edges: Vec<Vec<u64>>
+    // The package in whose `node_modules` each package sits.
+    priv parents: Vec<Option<u64>>
+    // Packages the extension itself needs at run time.
+    priv runtime: Vec<u64>
+    // Packages the root `devDependencies` name.
+    priv development: Vec<u64>
+}
+
+priv struct PrunePlan {
+    priv dirs: Vec<str>
+    priv removed: Vec<bool>
+}
+
+// `kept` without the files of installed packages that only the root `devDependencies` lead to. Whenever the layout or
+// a `package.json` is not understood, `kept` comes back unchanged. `icon` is the manifest's local icon, or "".
+priv fn prune_development(bundle: Bundle, icon: str, move kept: Vec<str>) -> Vec<str> fails { Error } {
+    let .Some(plan) = prune_plan(bundle, icon)? else { return kept }
+    let pruned: Vec<str> = [path.clone() for path in kept if !prune_drops(plan, path)]
+    pruned
+}
+
+priv fn prune_drops(plan: PrunePlan, path: str) -> bool {
+    let .Some(place) = prune_place(path) else { return false }
+    let .Some(id) = prune_owner(plan.dirs, place) else { return false }
+    plan.removed[id]
+}
+
+priv fn prune_plan(bundle: Bundle, icon: str) -> Option<PrunePlan> fails { Error } {
+    let .Some(tree) = prune_tree(bundle)? else { return .None }
+    // Packages the development dependencies lead to are the only candidates.
+    let candidates = prune_reach(tree, tree.development.clone(), false)
+    let needed = tree.runtime.clone()
+    for id in 0..tree.dirs.len() {
+        if !candidates[id] { needed.push(id) }
+    }
+    // Never remove what the manifest names, whatever `package.json` says about it.
+    let named = prune_manifest_names(bundle)?
+    for id in 0..tree.dirs.len() {
+        if prune_contains(named, prune_name(tree.dirs[id])) { needed.push(id) }
+    }
+    if prune_place(icon) is .Some(place) {
+        if prune_owner(tree.dirs, place) is .Some(id) { needed.push(id) }
+    }
+    // A package that stays also keeps the packages it is nested in.
+    let stays = prune_reach(tree, move needed, true)
+    let removed: Vec<bool> = [!stays[id] for id in 0..tree.dirs.len()]
+    .Some(PrunePlan { dirs: tree.dirs.clone(), removed })
+}
+
+// The packages reachable from `pending`, those included; with `climb`, also the packages they are nested in.
+priv fn prune_reach(tree: PruneTree, move pending: Vec<u64>, climb: bool) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(tree.dirs.len(), false)
+    while !pending.is_empty() {
+        let id = try { pending.pop()? } catch { NotFound {} => break }
+        if seen[id] { continue }
+        seen[id] = true
+        for next in tree.edges[id] { pending.push(next) }
+        if climb {
+            if tree.parents[id] is .Some(parent) { pending.push(parent) }
+        }
+    }
+    seen
+}
+
+// Read the installed packages of a bundle. `None` means there is nothing that can safely be pruned.
+priv fn prune_tree(bundle: Bundle) -> Option<PruneTree> fails { Error } {
+    let .Some(root) = bundle.archive.find(PACKAGE_JSON) else { return .None }
+    let .Some(root_text) = prune_text(bundle, bundle.members[root])? else { return .None }
+    let .Some(declared) = prune_declared(root_text, true) else { return .None }
+    if declared.development.is_empty() { return .None }
+
+    let dirs: Vec<str> = []
+    for member in bundle.members {
+        if member.is_dir { continue }
+        let .Some(place) = prune_place(member.path) else { return .None }
+        for dir in place.chain { dirs.push(dir.clone()) }
+    }
+    dirs.sort()
+    dirs.dedup()
+
+    let edges: Vec<Vec<u64>> = []
+    let parents: Vec<Option<u64>> = []
+    for dir in dirs {
+        edges.push([])
+        // Every directory in a chain is itself in `dirs`.
+        let parent: Option<u64> = .None
+        if prune_place("$dir/$PACKAGE_JSON") is .Some(place) {
+            if place.chain.len() > 1 { parent = prune_find(dirs, place.chain[place.chain.len() - 2]) }
+        }
+        parents.push(parent)
+    }
+
+    let described: Vec<bool> = Vec.filled(dirs.len(), false)
+    let runtime: Vec<u64> = []
+    let development: Vec<u64> = []
+    let bytes: u64 = 0
+    let dependencies: u64 = declared.runtime.len() + declared.development.len()
+    let top = prune_bases("")
+    for name in declared.runtime {
+        if prune_resolve(dirs, top.view_of(), name) is .Some(id) { runtime.push(id) }
+    }
+    for name in declared.development {
+        if prune_resolve(dirs, top.view_of(), name) is .Some(id) { development.push(id) }
+    }
+
+    for member in bundle.members {
+        if member.is_dir || !member.path.ends_with("/$PACKAGE_JSON") { continue }
+        let .Some(place) = prune_place(member.path) else { return .None }
+        let dir = member.path[0..member.path.len() - PACKAGE_JSON.len() - 1].clone()
+        if dir.split("/").len() > PRUNE_MAX_SEGMENTS { return .None }
+        let owner = prune_owner(dirs, place)
+        let own = match owner { .Some(id) => dirs[id] == dir, .None => false }
+        // A package's own `package.json`, and those of projects in the extension, must be understood.
+        let strict = own || (owner.is_none() && !place.loose)
+        bytes += member.size
+        if bytes > PRUNE_MAX_PACKAGE_JSON_BYTES { return .None }
+        let text = prune_text(bundle, member)? ?? ""
+        // Empty text is not an object, so an unreadable file counts as not understood.
+        let .Some(found) = prune_declared(text, false) else {
+            if strict { return .None }
+            continue
+        }
+        if own {
+            if owner is .Some(id) { described[id] = true }
+        }
+        dependencies += found.runtime.len()
+        if dependencies > PRUNE_MAX_DEPENDENCIES { return .None }
+        let bases = prune_bases(dir)
+        for name in found.runtime {
+            if prune_resolve(dirs, bases.view_of(), name) is .Some(target) {
+                match owner {
+                    .Some(id) => edges[id].push(target),
+                    .None => runtime.push(target),
+                }
+            }
+        }
+    }
+    // Without its `package.json` there is no telling what a package needs.
+    if described.contains(false) { return .None }
+    .Some(PruneTree { dirs, edges, parents, runtime, development })
+}
+
+// `None` for a layout that is not npm's: a file that is itself a module in `node_modules`, pnpm's store, or nesting
+// too deep to analyze.
+priv fn prune_place(path: str) -> Option<PrunePlace> {
+    let parts = path.split("/")
+    let chain: Vec<str> = []
+    let loose = false
+    // The number of segments in the innermost package directory.
+    let end: u64 = 0
+    loop (i: u64 = 0) {
+        if i + 1 >= parts.len() { break }
+        if parts[i] != "node_modules" { continue(i + 1) }
+        if !chain.is_empty() && i != end {
+            loose = true
+            break
+        }
+        if parts[i + 1].starts_with(".") {
+            if parts[i + 1] == ".pnpm" { return .None }
+            loose = true
+            break
+        }
+        if i + 2 == parts.len() { return .None }
+        let scoped = parts[i + 1].starts_with("@")
+        if scoped && i + 3 == parts.len() {
+            if !parts[i + 2].starts_with(".") { return .None }
+            loose = true
+            break
+        }
+        end = i + (if scoped { 3 } else { 2 })
+        if chain.len() >= PRUNE_MAX_NESTING { return .None }
+        chain.push(std.text.join(parts.slice(0, end), "/"))
+        continue(end)
+    }
+    .Some(PrunePlace { chain, loose })
+}
+
+// The package whose files these are.
+priv fn prune_owner(dirs: Vec<str>, place: PrunePlace) -> Option<u64> {
+    if place.chain.is_empty() { return .None }
+    prune_find(dirs, place.chain[place.chain.len() - 1])
+}
+
+priv fn prune_find(sorted: Vec<str>, value: str) -> Option<u64> {
+    try { .Some(sorted.binary_search(value.clone())?) } catch {
+        NotFound {} => .None,
+    }
+}
+
+priv fn prune_contains(sorted: Vec<str>, value: str) -> bool { prune_find(sorted, value).is_some() }
+
+// The `node_modules/` prefixes Node searches from the directory `dir`, nearest first.
+priv fn prune_bases(dir: str) -> Vec<str> {
+    let bases: Vec<str> = ["node_modules/"]
+    if !dir.is_empty() {
+        let prefix = ""
+        for part in dir.split("/") {
+            prefix.push(part)
+            prefix.push("/")
+            if part != "node_modules" { bases.push("${prefix}node_modules/") }
+        }
+    }
+    bases.reverse()
+    bases
+}
+
+priv fn prune_resolve(dirs: Vec<str>, bases: [str], name: str) -> Option<u64> {
+    for base in bases {
+        if prune_find(dirs, "$base$name") is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+// The package name a directory is installed under: what follows its last "node_modules/".
+priv fn prune_name(dir: str) -> str {
+    let parts = dir.split("/")
+    let last = parts.len() - 1
+    if last > 0 && parts[last - 1].starts_with("@") { "${parts[last - 1]}/${parts[last]}" } else { parts[last].clone() }
+}
+
+// Add the names of the packages that a string anywhere in `value` mentions as a path below `node_modules/`. The
+// strings are the decoded ones, so JSON escapes cannot hide a mention.
+priv fn prune_named_in(value: std.json.DocNode, mut names: Vec<str>) {
+    if value.is_str() {
+        prune_mentions(value.as_str() ?? "", mut names)
+    } else if value.is_array() {
+        let items = value.elems()
+        while items.next(value) is .Some(item) { prune_named_in(item, mut names) }
+    } else if value.is_object() {
+        let fields = value.fields()
+        while fields.next(value) is .Some(field) { prune_named_in(field.value, mut names) }
+    }
+}
+
+// Add the names following each "node_modules" segment of `text`, read as a path with either kind of separator.
+priv fn prune_mentions(text: str, mut names: Vec<str>) {
+    let segments: Vec<str> = [
+        segment.clone() for segment in text.replace("\\", "/").split("/") if !segment.is_empty() && segment != "."
+    ]
+    for i in 1..segments.len() {
+        if !segments[i - 1].ends_with("node_modules") { continue }
+        if segments[i].starts_with("@") && i + 1 < segments.len() {
+            names.push("${segments[i]}/${segments[i + 1]}")
+        } else {
+            names.push(segments[i].clone())
+        }
+    }
+}
+
+// Sorted names of the packages the manifest mentions.
+priv fn prune_manifest_names(bundle: Bundle) -> Vec<str> fails { Error } {
+    let .Some(i) = bundle.archive.find(MANIFEST_PATH) else {
+        fail Error { message: "the bundle has no manifest.json" }
+    }
+    let text = metadata_text(bundle, bundle.members[i])?
+    let doc: std.json.Doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail Error { message: "manifest: invalid JSON" }
+    }
+    let names: Vec<str> = []
+    prune_named_in(doc.root(), mut names)
+    names.sort()
+    names
+}
+
+// A `package.json` as text, or `None` when it is too large or not UTF-8.
+priv fn prune_text(bundle: Bundle, member: Member) -> Option<str> fails { Error } {
+    if member.size > MAX_METADATA_BYTES { return .None }
+    let bytes = decode(bundle, member)?
+    try { .Some(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+// `None` unless `text` is a JSON object whose dependency fields have their usual shape and appear once each.
+// `devDependencies` is only read, and only has to be well formed, for the `root` package.
+priv fn prune_declared(text: str, root: bool) -> Option<PruneDeclared> {
+    let start: u64 = if text.starts_with("\u{FEFF}") { "\u{FEFF}".len() } else { 0 }
+    let body = text[start..text.len()].clone()
+    let doc: std.json.Doc = try { std.json.Doc.parse(body)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let object = doc.root()
+    if !object.is_object() { return .None }
+    let runtime: Vec<str> = []
+    let development: Vec<str> = []
+    let seen: Vec<str> = []
+    let fields = object.fields()
+    while fields.next(object) is .Some(field) {
+        let key = field.key_str()
+        let understood = match key {
+            "dependencies" | "optionalDependencies" | "peerDependencies" => prune_names(field.value, mut runtime),
+            "bundleDependencies" | "bundledDependencies" => prune_bundled(field.value, mut runtime),
+            "devDependencies" => !root || prune_names(field.value, mut development),
+            _ => continue,
+        }
+        if !understood || seen.contains(key.clone()) { return .None }
+        seen.push(key)
+    }
+    .Some(PruneDeclared { runtime, development })
+}
+
+// An object from package names to version strings; very old packages write an empty array instead.
+priv fn prune_names(value: std.json.DocNode, mut names: Vec<str>) -> bool {
+    if value.is_array() { return value.len() == 0 }
+    if !value.is_object() { return false }
+    let fields = value.fields()
+    while fields.next(value) is .Some(field) {
+        let name = field.key_str()
+        if !field.value.is_str() || !prune_is_name(name) { return false }
+        names.push(name)
+    }
+    true
+}
+
+// `bundleDependencies`: a list of names, or a boolean covering `dependencies`, which are read anyway.
+priv fn prune_bundled(value: std.json.DocNode, mut names: Vec<str>) -> bool {
+    if value.is_bool() { return true }
+    if !value.is_array() { return false }
+    let items = value.elems()
+    while items.next(value) is .Some(item) {
+        let .Some(name) = item.as_str() else { return false }
+        if !prune_is_name(name) { return false }
+        names.push(name)
+    }
+    true
+}
+
+// "name" or "@scope/name".
+priv fn prune_is_name(name: str) -> bool {
+    let parts = name.split("/")
+    for part in parts {
+        if part.is_empty() || part.starts_with(".") { return false }
+    }
+    parts.len() == (if name.starts_with("@") { 2 } else { 1 })
+}

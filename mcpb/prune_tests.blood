@@ -1,0 +1,341 @@
+namespace mcpb
+
+// A bundle of TEST_MANIFEST plus `files`, whose text writes `'` for `"`.
+priv fn prune_bundle(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("manifest.json", std.bytes.of_str(TEST_MANIFEST).view_of(), .Deflated)?
+    for file in files {
+        archive.put(file.0, std.bytes.of_str(manifest_q(file.1)).view_of(), .Stored)?
+    }
+    archive.to_bytes()
+}
+
+// The `package.json` of the package installed in `dir`.
+priv fn prune_package(dir: str, fields: str) -> (str, str) { ("$dir/package.json", "{$fields}") }
+
+// The installed packages that `clean` leaves behind, by directory, sorted.
+priv fn prune_left(files: [(str, str)]) -> Vec<str> fails { Error, zip.Error } {
+    let names = entry_names(clean(prune_bundle(files)?.view_of())?.view_of())?
+    let dirs: Vec<str> = [
+        name[0..name.len() - "/package.json".len()].clone()
+        for name in names if name.ends_with("/package.json") && name.contains("node_modules/")
+    ]
+    dirs.sort()
+    dirs
+}
+
+// Whether `clean` keeps every file of a bundle holding a removable development dependency plus `extra`.
+priv fn prune_keeps_all(extra: [(str, str)]) -> bool fails { Error, zip.Error } {
+    let files: Vec<(str, str)> = [
+        ("package.json", "{'devDependencies':{'tool':'1'}}"),
+        prune_package("node_modules/tool", "'name':'tool'"),
+    ]
+    for file in extra { files.push((file.0.clone(), file.1.clone())) }
+    let data = prune_bundle(files.view_of())?
+    entry_names(clean(data.view_of())?.view_of())?.len() == entry_names(data.view_of())?.len()
+}
+
+test "clean drops what only development dependencies lead to" {
+    let files = [
+        ("package.json", """
+            {"dependencies":{"app":"1","@s/lib":"1"},"optionalDependencies":{"opt":"1"},
+             "peerDependencies":{"peer":"1"},"devDependencies":{"tool":"1","@types/x":"1","app":"1","absent":"1"}}
+            """),
+        prune_package("node_modules/app", "'dependencies':{'shared':'1'},'devDependencies':['ignored']"),
+        prune_package("node_modules/@s/lib", "'peerDependencies':{'peer-of-lib':'1'},'dependencies':{'v':'2'}"),
+        prune_package("node_modules/@s/lib/node_modules/v", "'optionalDependencies':{'deep':'1'}"),
+        prune_package("node_modules/v", "'name':'the version only the tool uses'"),
+        prune_package("node_modules/deep", ""),
+        prune_package("node_modules/opt", ""),
+        prune_package("node_modules/peer", ""),
+        prune_package("node_modules/peer-of-lib", ""),
+        prune_package("node_modules/shared", ""),
+        prune_package("node_modules/tool", "'dependencies':{'shared':'1','only-tool':'1','v':'1','nested':'1'}"),
+        ("node_modules/tool/index.js", ""),
+        prune_package("node_modules/tool/node_modules/nested", ""),
+        prune_package("node_modules/only-tool", ""),
+        prune_package("node_modules/@types/x", ""),
+    ]
+    assert prune_left(files)? == [
+        "node_modules/@s/lib", "node_modules/@s/lib/node_modules/v", "node_modules/app", "node_modules/deep",
+        "node_modules/opt", "node_modules/peer", "node_modules/peer-of-lib", "node_modules/shared",
+    ]
+    let once = clean(prune_bundle(files)?.view_of())?
+    assert clean(once.view_of())? == once
+    let names = entry_names(once.view_of())?
+    assert names.contains("package.json")
+    assert !names.contains("node_modules/tool/index.js")
+}
+
+test "clean keeps packages it cannot tie to a development dependency, and what they need" {
+    assert prune_left([
+        ("package.json", "{'devDependencies':{'tool':'1'}}"),
+        prune_package("node_modules/tool", "'dependencies':{'helper':'1','other':'1'}"),
+        prune_package("node_modules/helper", ""),
+        prune_package("node_modules/other", ""),
+        prune_package("node_modules/unlisted", "'dependencies':{'helper':'1'}"),
+    ])? == ["node_modules/helper", "node_modules/unlisted"]
+    // An unlisted package inside a development one keeps its host.
+    assert prune_left([
+        ("package.json", "{'devDependencies':{'tool':'1'}}"),
+        prune_package("node_modules/tool", ""),
+        prune_package("node_modules/tool/node_modules/unlisted", ""),
+    ])? == ["node_modules/tool", "node_modules/tool/node_modules/unlisted"]
+}
+
+test "clean counts the needs of nested projects, their packages and package subdirectories" {
+    assert prune_left([
+        ("package.json", "\u{FEFF}{'devDependencies':{'a':'1','b':'1','c':'1','d':'1'}}"),
+        prune_package("node_modules/a", ""),
+        prune_package("node_modules/b", ""),
+        prune_package("node_modules/c", ""),
+        prune_package("node_modules/d", ""),
+        ("server/package.json", "{'dependencies':{'a':'1'},'devDependencies':{'d':'1'}}"),
+        prune_package("server/node_modules/x", "'dependencies':{'b':'1'}"),
+        prune_package("node_modules/e", ""),
+        ("node_modules/e/dist/package.json", "{'dependencies':{'c':'1'}}"),
+        // Fixtures inside a package need not be valid.
+        ("node_modules/e/test/package.json", "{"),
+        ("node_modules/e/test/node_modules/file.js", ""),
+        ("node_modules/.package-lock.json", "{}"),
+        ("node_modules/.cache2/package.json", "{"),
+    ])? == [
+        "node_modules/.cache2", "node_modules/a", "node_modules/b", "node_modules/c", "node_modules/e",
+        "node_modules/e/dist", "node_modules/e/test", "server/node_modules/x",
+    ]
+}
+
+test "clean never removes a package the manifest names" {
+    let manifest = TEST_MANIFEST.replace("server/index.js", "node_modules/@s/run/cli.js")
+    let archive = zip.Archive.from_bytes(prune_bundle([
+        ("package.json", "{'devDependencies':{'@s/run':'1','tool':'1'}}"),
+        prune_package("node_modules/@s/run", "'dependencies':{'dep':'1'}"),
+        prune_package("node_modules/dep", ""),
+        prune_package("node_modules/tool", ""),
+    ])?.view_of())?
+    archive.put("manifest.json", std.bytes.of_str(manifest).view_of(), .Deflated)?
+    let names = entry_names(clean(archive.to_bytes().view_of())?.view_of())?
+    assert names == [
+        "manifest.json", "node_modules/@s/run/package.json", "node_modules/dep/package.json", "package.json",
+    ]
+    let icon = zip.Archive.from_bytes(prune_bundle([
+        ("package.json", "{'devDependencies':{'art':'1'}}"),
+        prune_package("node_modules/art", ""),
+    ])?.view_of())?
+    icon.put("manifest.json", std.bytes.of_str(manifest_with_icon("x/..//node_modules//art/i.png")).view_of(), .Stored)?
+    icon.put("node_modules/art/i.png", png().view_of(), .Stored)?
+    let cleaned = entry_names(clean(icon.to_bytes().view_of())?.view_of())?
+    assert cleaned.contains("node_modules/art/i.png")
+}
+
+test "clean reads the manifest's paths however JSON spells them" {
+    for spelled in [
+        r"\u006eode_modules/@s/run/cli.js", r"node_modules\/@s\u002frun/cli.js", r"node_modules\\@s\\run\\cli.js",
+        "./node_modules//@s/./run/cli.js",
+    ] {
+        let manifest = TEST_MANIFEST.replace("server/index.js", spelled)
+        let archive = zip.Archive.from_bytes(prune_bundle([
+            ("package.json", "{'devDependencies':{'@s/run':'1','tool':'1'}}"),
+            prune_package("node_modules/@s/run", ""),
+            prune_package("node_modules/tool", ""),
+        ])?.view_of())?
+        archive.put("manifest.json", std.bytes.of_str(manifest).view_of(), .Deflated)?
+        let names = entry_names(clean(archive.to_bytes().view_of())?.view_of())?
+        assert names == ["manifest.json", "node_modules/@s/run/package.json", "package.json"]
+    }
+}
+
+test "clean prunes nothing when the tree is not understood" {
+    assert !prune_keeps_all([])?
+    let extras: Vec<(str, str)> = [
+        ("node_modules/bad/package.json", "{"),
+        ("node_modules/bad/package.json", "[]"),
+        ("node_modules/bad/package.json", "{'dependencies':'tool'}"),
+        ("node_modules/bad/package.json", "{'dependencies':['tool']}"),
+        ("node_modules/bad/package.json", "{'dependencies':{'tool':1}}"),
+        ("node_modules/bad/package.json", "{'dependencies':{'../tool':'1'}}"),
+        ("node_modules/bad/package.json", "{'peerDependencies':null}"),
+        ("node_modules/bad/package.json", "{'bundleDependencies':[1]}"),
+        ("node_modules/bad/package.json", "{'dependencies':{'tool':'1'},'dependencies':{}}"),
+        ("node_modules/bare/index.js", ""),
+        ("node_modules/tool/node_modules/bare/index.js", ""),
+        ("node_modules/loose.js", ""),
+        ("node_modules/@s/loose.js", ""),
+        ("node_modules/.pnpm/x@1/node_modules/x/package.json", "{}"),
+        ("server/package.json", "{"),
+    ]
+    for extra in extras {
+        assert prune_keeps_all([(extra.0.clone(), extra.1.clone())])?
+    }
+}
+
+test "clean prunes nothing without a usable root package.json" {
+    let tool = prune_package("node_modules/tool", "")
+    for root in [
+        "{", "{'devDependencies':{'tool':'1'},'dependencies':5}",
+        "{'devDependencies':{'tool':'1'},'devDependencies':{}}", "{'devDependencies':'tool'}", "{}",
+    ] {
+        assert prune_left([("package.json", root.clone()), (tool.0.clone(), tool.1.clone())])? == ["node_modules/tool"]
+    }
+    assert prune_left([(tool.0.clone(), tool.1.clone())])? == ["node_modules/tool"]
+}
+
+test "clean prunes nothing from an oversized dependency tree" {
+    let dir = "node_modules/p"
+    for _ in 0..PRUNE_MAX_NESTING { dir.push("/node_modules/p") }
+    assert prune_keeps_all([prune_package(dir, "")])?
+}
+
+// Which of the packages `p0..` the roots lead to.
+priv fn prune_model_reach(edges: Vec<Vec<u64>>, move pending: Vec<u64>) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(edges.len(), false)
+    while !pending.is_empty() {
+        let id = try { pending.pop()? } catch { NotFound {} => break }
+        if seen[id] { continue }
+        seen[id] = true
+        for next in edges[id] { pending.push(next) }
+    }
+    seen
+}
+
+// JSON members naming the packages `ids`.
+priv fn prune_model_names(ids: Vec<u64>) -> str {
+    let members: Vec<str> = ["'p$id':'1'" for id in ids]
+    std.text.join(members, ",")
+}
+
+priv fn prune_draw_ids(mut t: std.Tape, count: u64, one_in: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in 0..count {
+        if t.pick(one_in) == one_in - 1 { ids.push(id) }
+    }
+    ids
+}
+
+test "property: a hoisted tree keeps exactly what is not exclusive to development dependencies" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let count = 1 + t.pick(7)
+        let fields = ["dependencies", "optionalDependencies", "peerDependencies"]
+        let edges: Vec<Vec<u64>> = []
+        let files: Vec<(str, str)> = []
+        for id in 0..count {
+            let needs = prune_draw_ids(mut t, count, 4)
+            let field = fields[t.pick(fields.len())].clone()
+            files.push(prune_package("node_modules/p$id", "'$field':{${prune_model_names(needs)}}"))
+            edges.push(needs)
+        }
+        let runtime = prune_draw_ids(mut t, count, 3)
+        let development = prune_draw_ids(mut t, count, 2)
+        let root = "'dependencies':{${prune_model_names(runtime)}}"
+        files.push((
+            "package.json", "{$root,'devDependencies':{${prune_model_names(development)}}}"
+        ))
+        let only = prune_model_reach(edges, development)
+        let needed = runtime
+        for id in 0..count {
+            if !only[id] { needed.push(id) }
+        }
+        let stays = prune_model_reach(edges, needed)
+        let expected: Vec<str> = ["node_modules/p$id" for id in 0..count if stays[id]]
+        try {
+            let once = clean(prune_bundle(files.view_of())?.view_of())?
+            prune_left(files.view_of())? == expected && clean(once.view_of())? == once
+        } catch {
+            Error { message } => {
+                t.show("failure", message)
+                false
+            }
+            e => {
+                t.show("failure", "${e}")
+                false
+            }
+        }
+    }
+}
+
+// Node's lookup of `name` from `from`, written independently of the implementation.
+priv fn prune_model_lookup(dirs: Vec<str>, from: str, name: str) -> str {
+    let parts: Vec<str> = if from.is_empty() { [] } else { from.split("/") }
+    loop (depth: u64 = parts.len()) {
+        let base = std.text.join(parts.slice(0, depth), "/")
+        let candidate = if base.is_empty() { "node_modules/$name" } else { "$base/node_modules/$name" }
+        if !base.ends_with("node_modules") && dirs.contains(candidate.clone()) { return candidate }
+        if depth == 0 { break }
+        continue(depth - 1)
+    }
+    ""
+}
+
+test "property: nested trees resolve every surviving dependency as before" {
+    let names = ["a", "b", "c", "@s/d"]
+    verify.property(seed: 22, trials: 300) { mut t =>
+        let dirs: Vec<str> = []
+        for _ in 0..1 + t.pick(8) {
+            let at = t.pick(dirs.len() + 1)
+            let host = if at == dirs.len() { "" } else { "${dirs[at]}/" }
+            let dir = "${host}node_modules/${names[t.pick(names.len())]}"
+            if !dirs.contains(dir.clone()) { dirs.push(dir) }
+        }
+        let needs: Vec<Vec<str>> = []
+        let files: Vec<(str, str)> = []
+        for dir in dirs {
+            let wanted: Vec<str> = [name.clone() for name in names if t.pick(4) == 3]
+            let members: Vec<str> = ["'$name':'1'" for name in wanted]
+            files.push(prune_package(dir, "'dependencies':{${std.text.join(members, ",")}}"))
+            needs.push(wanted)
+        }
+        let runtime: Vec<str> = [name.clone() for name in names if t.pick(3) == 2]
+        let development: Vec<str> = [name.clone() for name in names if t.pick(2) == 1]
+        let used: Vec<str> = ["'$name':'1'" for name in runtime]
+        let tools: Vec<str> = ["'$name':'1'" for name in development]
+        let root = "'dependencies':{${std.text.join(used, ",")}}"
+        files.push(("package.json", "{$root,'devDependencies':{${std.text.join(tools, ",")}}}"))
+        try {
+            let left = prune_left(files.view_of())?
+            let same = true
+            for name in runtime {
+                if prune_model_lookup(dirs, "", name) != prune_model_lookup(left, "", name) { same = false }
+            }
+            for i in 0..dirs.len() {
+                if !left.contains(dirs[i].clone()) { continue }
+                for name in needs[i] {
+                    if prune_model_lookup(dirs, dirs[i], name) != prune_model_lookup(left, dirs[i], name) {
+                        same = false
+                    }
+                }
+            }
+            // Whatever goes is something a development dependency leads to.
+            let edges: Vec<Vec<u64>> = []
+            for i in 0..dirs.len() {
+                let found: Vec<u64> = []
+                for name in needs[i] {
+                    let target = prune_model_lookup(dirs, dirs[i], name)
+                    for j in 0..dirs.len() {
+                        if dirs[j] == target { found.push(j) }
+                    }
+                }
+                edges.push(found)
+            }
+            let entry: Vec<u64> = [
+                j for j in 0..dirs.len()
+                if development.contains(dirs[j]["node_modules/".len()..dirs[j].len()].clone())
+                    && dirs[j].starts_with("node_modules/")
+            ]
+            let only = prune_model_reach(edges, entry)
+            for i in 0..dirs.len() {
+                if !left.contains(dirs[i].clone()) && !only[i] { same = false }
+            }
+            let once = clean(prune_bundle(files.view_of())?.view_of())?
+            same && clean(once.view_of())? == once
+        } catch {
+            Error { message } => {
+                t.show("failure", message)
+                false
+            }
+            e => {
+                t.show("failure", "${e}")
+                false
+            }
+        }
+    }
+}
