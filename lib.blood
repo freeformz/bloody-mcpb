@@ -1,0 +1,4 @@
+namespace mcpb
+
+/// A bundle or manifest could not be processed.
+pub struct Error { pub message: str }
