@@ -104,7 +104,7 @@ blocks publication for every platform.
 
 ## What is pinned
 
-- **Blood 0.0.26**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
+- **Blood 0.0.28**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
   SHA-256 of the archive for Linux x86-64, Linux ARM64 and macOS ARM64. Builds install with
   [mise](https://mise.jdx.dev) in locked mode, which refuses a tool or platform missing from the lockfile and a download
   with another digest. CI does not cache the toolchain, and fails if `mise.lock` does not match `mise.toml`.

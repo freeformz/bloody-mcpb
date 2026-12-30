@@ -1,7 +1,7 @@
 # Using `mcpb` from Blood
 
 The library is a separate package in `mcpb/`. The executable is a consumer, not a dependency.
-Use Blood 0.0.26. Add the following fields to your `Package` in `package.blood`, merging with
+Use Blood 0.0.28. Add the following fields to your `Package` in `package.blood`, merging with
 any existing dependencies. Pin a reviewed Git commit in place of `COMMIT` (full 40-character SHA):
 
 ```blood
@@ -10,12 +10,13 @@ deps: [Dep {
     source: .Git { url: "https://github.com/freeformz/bloody-mcpb.git", rev: "COMMIT", path: "mcpb" }
     caps: [.Fs]
 }]
-grants: [Grant { via: ["mcpb", "tls"], caps: [.Fs] }]
+grants: [Grant { source: .Blood, via: ["mcpb", "tls"], caps: [.Fs] }]
 ```
 
 In a workspace put `grants` in `workspace.blood`. Review these filesystem grants before running
 `blood pkg lock`. `mcpb` uses filesystem access to pack and unpack directories. Blood's first-party
-`tls` package requires its own grant, even when used for in-memory certificate operations.
+`tls` package requires its own grant, even when used for in-memory certificate operations. The grant's `source` says
+where the granted package comes from (`.Blood` for `tls`); Blood 0.0.27 and later reject a grant without it.
 
 ## Example
 

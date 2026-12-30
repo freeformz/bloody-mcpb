@@ -3,7 +3,7 @@
 min_version = "2026.12.21"
 
 [tools]
-blood = "0.0.26"
+blood = "0.0.28"
 
 # Refuse to install anything that mise.lock does not cover.
 [tool_config]
