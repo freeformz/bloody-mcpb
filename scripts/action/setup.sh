@@ -12,12 +12,12 @@ fail() {
 
 # The release to download, and the SHA-256 of its raw executable for each supported runner. The pin is independent of
 # the version of the sources around this script; change the version and all three digests together.
-release_version=0.1.0
+release_version=0.1.1
 host="$(uname -s) $(uname -m)"
 case $host in
-"Linux x86_64") platform=linux-x86_64 sha256=6bdc08cbd5eaaf2f888fe58edbff0ffd22cd636e91b5f8cf53e2f59d3fe9a806 ;;
-"Linux aarch64" | "Linux arm64") platform=linux-arm64 sha256=640c204339ea2c5fe1df5b84f32409c6091e7fdf6baad58758a59a92cf5d393b ;;
-"Darwin arm64") platform=macos-arm64 sha256=c03a75b32c43005669f80f3cd2728f42a83dc2093e0bb686cbbfead457814644 ;;
+"Linux x86_64") platform=linux-x86_64 sha256=2ec28868fa1b7f7062fce03a6a10ed026a6a61c1146aced9d1efca9a6c38930d ;;
+"Linux aarch64" | "Linux arm64") platform=linux-arm64 sha256=bdf0f6403de7c0b58a92590c94e0fdfb0c15785afec26813b2a3099d93c932fe ;;
+"Darwin arm64") platform=macos-arm64 sha256=bdc4f9795e7a7d0bdbd71bb804eb095272850f8989e2531816ed710e21068cb4 ;;
 *) fail "no bmcpb release for this runner: $host" ;;
 esac
 url=https://github.com/freeformz/bloody-mcpb/releases/download/v$release_version/bmcpb-$release_version-$platform
