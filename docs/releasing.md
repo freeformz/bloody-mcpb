@@ -103,20 +103,42 @@ blocks publication for every platform.
 
 ## What is pinned
 
-- **Blood 0.0.19**: [`scripts/ci/install-blood.sh`](../scripts/ci/install-blood.sh) checks each archive against a
-  SHA-256 recorded in the script.
+- **Blood 0.0.19**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
+  SHA-256 of the archive for Linux x86-64, Linux ARM64 and macOS ARM64. Builds install with
+  [mise](https://mise.jdx.dev) in locked mode, which refuses a tool or platform missing from the lockfile and a download
+  with another digest. CI does not cache the toolchain, and fails if `mise.lock` does not match `mise.toml`.
+- **mise**: [`build.yml`](../.github/workflows/build.yml) pins the version of mise and the commit of
+  [`jdx/mise-action`](https://github.com/jdx/mise-action). `min_version` in `mise.toml` rejects an older mise locally.
 - **Blood packages**: `package.lock` records their commits and content hashes.
 - **Actions**: referenced by commit SHA.
 
 Runner images, and therefore clang and the system libraries, are not pinned. Builds are not reproducible byte for byte.
 Only the `publish` job can write to the repository, and it runs nothing that a build produced.
 
-To move to another Blood release, change the version and all three digests in `install-blood.sh`, update the lock with
-`blood pkg update`, and update the version named in `README.md` and here. Refresh the notices in `licenses/blood/` from the same Blood tag.
+## Update Blood
+
+Nothing moves to a new release by itself. To see whether there is one (fish):
+
+```fish
+mise outdated --bump   # the pinned and the newest release
+```
+
+Read the [release notes](https://github.com/anomalyco/blood/releases) first: Blood makes no compatibility promises
+before 1.0. Then, in one change:
+
+1. Set the version in `mise.toml`.
+2. Run `mise lock`, then `mise install` and `mise lock --check`. Commit `mise.toml` and `mise.lock` together. Compare the
+   three new digests with the release's `SHA256SUMS.txt`. Do not edit `mise.lock` by hand.
+3. Move the dependencies to the matching tags with `blood pkg update`, then run the checks below.
+4. Update the version named in `README.md`, `AGENTS.md`, `docs/` and `scripts/ci/link-windows.ps1`.
+5. Refresh the notices in `licenses/blood/` from the same Blood tag.
+
+To update mise or `jdx/mise-action`, change the `version` or the commit SHA (and its version comment) in both places in
+`build.yml`. Keep `min_version` in `mise.toml` no newer than that `version`, and update the minimum named in `README.md`.
 
 ## Build the assets locally
 
-From the repository root, with Blood 0.0.19 and Clang 16 or newer:
+From the repository root, with the tools [set up](../README.md#build) and Clang 16 or newer:
 
 ```fish
 sh scripts/ci/gate.sh

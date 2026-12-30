@@ -1,0 +1,14 @@
+# The Blood toolchain for local builds, CI and releases. mise.lock records each download and its SHA-256.
+# To change versions, see "Update Blood" in docs/releasing.md.
+min_version = "2026.12.21"
+
+[tools]
+blood = "0.0.19"
+
+# Refuse to install anything that mise.lock does not cover.
+[tool_config]
+locked = true
+
+[settings]
+# The platforms that mise.lock must cover. Windows has no Blood toolchain; see docs/releasing.md.
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64"]
