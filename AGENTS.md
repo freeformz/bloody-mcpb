@@ -1,4 +1,4 @@
-This is a Blood 0.0.19 workspace. The root `bmcpb` executable consumes the public `mcpb/` library.
+This is a Blood 0.0.26 workspace. The root `bmcpb` executable consumes the public `mcpb/` library.
 Keep argument parsing, console output and process policy in the executable. Library operations should fail with
 `mcpb.Error` and request only the services they use. Never log key material or resolved user settings.
 

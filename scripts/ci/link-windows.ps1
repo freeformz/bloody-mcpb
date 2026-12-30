@@ -3,7 +3,7 @@
     Compiles and links the Windows LLVM IR that `blood build --emit ir` wrote on Linux.
 
 .DESCRIPTION
-    Blood 0.0.19 has no Windows toolchain archive, so a Windows executable is built in two steps: Linux emits LLVM IR
+    Both Windows targets use the same Linux toolchain for the first step of the build. Linux emits LLVM IR
     and a bootstrap.ps1, and this script runs that with the runner's clang, lld-link, MSVC and Windows SDK. It then
     embeds the application manifest, which the IR route leaves out, and checks the PE machine type.
 #>

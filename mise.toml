@@ -3,12 +3,12 @@
 min_version = "2026.12.21"
 
 [tools]
-blood = "0.0.19"
+blood = "0.0.26"
 
 # Refuse to install anything that mise.lock does not cover.
 [tool_config]
 locked = true
 
 [settings]
-# The platforms that mise.lock must cover. Windows has no Blood toolchain; see docs/releasing.md.
+# The platforms that mise.lock must cover. Windows jobs use IR emitted on Linux.
 lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64"]

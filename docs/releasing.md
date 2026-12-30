@@ -90,7 +90,8 @@ Linux builds run directly on Ubuntu 24.04. Older distributions may work but are 
 
 ### Windows
 
-Blood 0.0.19 has no Windows toolchain archive, so Windows executables are built in two steps:
+Blood publishes an experimental Windows x86-64 toolchain but no native Windows ARM64 toolchain.
+We build both Windows executables with the same pinned Linux compiler in two steps:
 
 1. The `linux-x86_64` job runs `blood build --emit ir --target <triple>` for both Windows targets.
 2. A Windows runner compiles and links that LLVM IR with its own clang, lld-link, MSVC and Windows SDK
@@ -103,7 +104,7 @@ blocks publication for every platform.
 
 ## What is pinned
 
-- **Blood 0.0.19**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
+- **Blood 0.0.26**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
   SHA-256 of the archive for Linux x86-64, Linux ARM64 and macOS ARM64. Builds install with
   [mise](https://mise.jdx.dev) in locked mode, which refuses a tool or platform missing from the lockfile and a download
   with another digest. CI does not cache the toolchain, and fails if `mise.lock` does not match `mise.toml`.
@@ -130,7 +131,7 @@ before 1.0. Then, in one change:
 2. Run `mise lock`, then `mise install` and `mise lock --check`. Commit `mise.toml` and `mise.lock` together. Compare the
    three new digests with the release's `SHA256SUMS.txt`. Do not edit `mise.lock` by hand.
 3. Move the dependencies to the matching tags with `blood pkg update`, then run the checks below.
-4. Update the version named in `README.md`, `AGENTS.md`, `docs/` and `scripts/ci/link-windows.ps1`.
+4. Update the version named in `README.md`, `AGENTS.md`, and `docs/`.
 5. Refresh the notices in `licenses/blood/` from the same Blood tag.
 
 To update mise or `jdx/mise-action`, change the `version` or the commit SHA (and its version comment) in both places in

@@ -56,6 +56,9 @@ checked, as in the reference tool.
 
 ## Archive form
 
+The ZIP reader accepts padding made up of NUL bytes after the archive comment, as produced by some streaming ZIP writers.
+Padding counts toward the bundle size limit. The writer does not add padding.
+
 `pack` and `clean` write file entries only, sorted by path, with `/` separators, UTF-8 names, Unix permission bits
 and a fixed 1980 timestamp. The same input therefore gives byte-identical output. Files are deflated at level 9, or
 stored when that is not smaller.
