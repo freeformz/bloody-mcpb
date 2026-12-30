@@ -267,6 +267,20 @@ test "unpack refuses link entries, signed bundles and damaged data" {
     }
 }
 
+test "a bundle may be padded with NUL bytes, but not followed by other data" {
+    let data = bundle_of([])?
+    for _ in 0..512 { data.push(0) }
+    assert validate_bundle(data.view_of())?.name == "demo"
+    data.push('x')
+    assert refuses_inspect(data.view_of())
+}
+
+test "a refused operation reads as permission denied" {
+    for kind in [std.sys.IoKind.Denied, .NotPermitted] {
+        assert io_failure(kind, "x").message == "x: permission denied"
+    }
+}
+
 test "directory entries are unpacked and cleaning drops them with excluded files" {
     provide { std.sys.MemFs } {
         let data = bundle_of(["empty/", "lib/", "lib/a.js", "debug.log", "tmp/x", ".mcpbignore-not", "zz"])?

@@ -27,7 +27,7 @@ needed for packaging. Publication is a separate, opt-in job.
 ## Build
 
 On Linux x86-64/ARM64 or macOS ARM64, use [mise](https://mise.jdx.dev) 2026.12.21 or newer and Clang 16 or newer.
-mise installs [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), as pinned in `mise.toml`, and
+mise installs [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), as pinned in `mise.toml`, and
 checks the download against `mise.lock`. From the repository root:
 
 ```sh
@@ -79,5 +79,5 @@ is experimental and adds `uv` support.
 ## License
 
 [Apache License, Version 2.0](LICENSE). Independent implementation, not affiliated with Anthropic or the MCP project.
-Binaries include code from [Blood 0.0.19](licenses/blood/LICENSE); see its
+Binaries include code from [Blood 0.0.26](licenses/blood/LICENSE); see its
 [third-party notices](licenses/blood/THIRD-PARTY-NOTICES.md).

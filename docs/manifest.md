@@ -80,7 +80,8 @@ closed: an unknown field is an error, except where the schema has a map (`env`, 
 | `localization` | 0.3+ | `resources` (contains `${locale}`, any case) and `default_locale` (BCP 47 shape), both required |
 | `_meta` | 0.3+ | an object of objects with any contents |
 
-A URL is any absolute URL that the WHATWG URL Standard accepts, of any scheme. An email address is ASCII
+URL fields accept absolute URLs of any scheme. Blood's WHATWG URL parser checks internationalized hostnames
+using IDNA. For example, it accepts `http://１２７.0.0.1` but rejects `http://⒈com`. An email address is ASCII
 `local@host.tld`, the same shape the reference accepts.
 
 Version 0.4 is experimental upstream and may change.

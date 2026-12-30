@@ -78,7 +78,7 @@ jobs:
           name: dist-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
-      # Windows has no Blood toolchain at this version; see scripts/ci/link-windows.ps1.
+      # Use the same Linux compiler for both Windows architectures; see scripts/ci/link-windows.ps1.
       - name: Emit Windows LLVM IR
         if: matrix.platform == 'linux-x86_64'
         run: |

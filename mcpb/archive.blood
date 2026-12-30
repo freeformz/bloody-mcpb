@@ -514,7 +514,7 @@ priv fn parent_of(path: str) -> Option<str> {
 priv fn io_failure(kind: std.sys.IoKind, path: str) -> Error {
     let reason = match kind {
         .NotFound => "not found",
-        .Denied => "permission denied",
+        .Denied | .NotPermitted => "permission denied",
         .Exists => "already exists",
         .NotDir => "not a directory",
         .IsDir => "is a directory",
