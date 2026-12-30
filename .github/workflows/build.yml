@@ -1,0 +1,160 @@
+# Gate, build, smoke test and package bmcpb on every platform. Called by ci.yml and release.yml; publishes nothing.
+# Each platform uploads an artifact named dist-PLATFORM holding its two release assets.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag that must match the version in package.blood, or empty.
+        type: string
+        default: ""
+    outputs:
+      version:
+        description: Version from package.blood.
+        value: ${{ jobs.version.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=$(sh scripts/ci/version.sh "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # Linking against the glibc 2.28 of AlmaLinux 8 lets the executables run on that and every later glibc.
+    container: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Before checkout, so that checkout uses git. dnf verifies the distribution's package signatures.
+      - name: Install build tools
+        run: dnf install -y clang gcc git tar gzip findutils
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: sh scripts/ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Check, lint and test
+        run: sh scripts/ci/gate.sh
+      - name: Build
+        run: blood build -o bmcpb
+      - name: Exercise the built CLI
+        run: sh tests/interop.sh
+      - name: Package and smoke test
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: sh scripts/ci/package.sh ./bmcpb "$VERSION" "$PLATFORM" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+      # Windows has no Blood toolchain at this version; see scripts/ci/link-windows.ps1.
+      - name: Emit Windows LLVM IR
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          blood build --emit ir --target x86_64-pc-windows-msvc -o ir/windows-x86_64
+          blood build --emit ir --target aarch64-pc-windows-msvc -o ir/windows-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.platform == 'linux-x86_64'
+        with:
+          name: windows-ir
+          path: ir/
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    name: macos-arm64
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: sh scripts/ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Check, lint and test
+        run: sh scripts/ci/gate.sh
+      - name: Build
+        run: blood build -o bmcpb
+      - name: Exercise the built CLI
+        run: sh tests/interop.sh
+      - name: Package and smoke test
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: sh scripts/ci/package.sh ./bmcpb "$VERSION" macos-arm64 dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos-arm64
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: ${{ matrix.platform }}
+    needs: [version, linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            arch: x86_64
+            runner: windows-2025
+          - platform: windows-arm64
+            arch: arm64
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-ir
+          path: ir
+      - name: Compile and link
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: ./scripts/ci/link-windows.ps1 -IrDir "ir/$env:PLATFORM" -Arch $env:ARCH -Out out/bmcpb.exe
+      - name: Package and smoke test
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: sh scripts/ci/package.sh out/bmcpb.exe "$VERSION" "$PLATFORM" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
