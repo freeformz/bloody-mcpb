@@ -1,0 +1,139 @@
+# Reusable workflow: validate the *.mcpb files in an artifact of the calling run and, only when asked, publish them
+# with their SHA256SUMS as a new GitHub Release of the pushed tag. It checks out nothing.
+#
+# The artifact must hold only bundles, at its top level. Names are letters, digits, ".", "_" and "-", start with a
+# letter or digit and end in ".mcpb".
+#
+# publish: false (the default) validates and releases nothing; the calling job needs only contents: read.
+# publish: true needs a push of a vMAJOR.MINOR.PATCH[-PRERELEASE] tag that still points at the pushed commit, and
+# the calling job must grant exactly contents: write. The publish job inherits the caller’s permissions because
+# GitHub refuses to start a run whose called workflow requests more than that, even for a job that would be skipped.
+name: publish-mcpb
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Name of the artifact, uploaded earlier in this run, that holds the *.mcpb files.
+        type: string
+        default: bundles
+      publish:
+        description: Create the GitHub Release. Otherwise only validate.
+        type: boolean
+        default: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.verify.outputs.sums }}
+    steps:
+      - name: Check the request
+        id: request
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          PUBLISH: ${{ inputs.publish }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DELETED: ${{ github.event.deleted }}
+        run: |
+          set -euo pipefail
+          # download-artifact takes an empty name to mean every artifact of the run.
+          if [[ -z $ARTIFACT ]]; then
+            echo "::error::the artifact input is empty"
+            exit 1
+          fi
+          number='(0|[1-9][0-9]*)'
+          tag="^refs/tags/v${number}[.]${number}[.]$number(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$"
+          if [[ $PUBLISH == true ]] && ! [[ $EVENT == push && $DELETED != true && $REF =~ $tag ]]; then
+            echo "::error::publish needs a push of a vMAJOR.MINOR.PATCH[-PRERELEASE] tag, not $EVENT of $REF"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/bundles
+      - uses: freeformz/bloody-mcpb@e46d433803039d70cf7b4cb6d3c07590848baeeb
+      - name: Validate the bundles and write SHA256SUMS
+        id: verify
+        env:
+          BUNDLES: ${{ runner.temp }}/bundles
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob dotglob
+          cd "$BUNDLES"
+          files=(*)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::the artifact holds no files"
+            exit 1
+          fi
+          name='^[A-Za-z0-9][A-Za-z0-9._-]*\.mcpb$'
+          scratch=$(mktemp -d "$RUNNER_TEMP/unpack.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          # Ignore workflow commands in diagnostics that may contain text from a bundle.
+          token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::stop-commands::$token"
+          for file in "${files[@]}"; do
+            if ! [[ $file =~ $name && -f $file && ! -L $file ]]; then
+              printf 'not a top-level *.mcpb file with a safe name: %q\n' "$file"
+              exit 1
+            fi
+            # bmcpb validates anything that is not a ZIP as a bare manifest, so require a ZIP first.
+            if [[ $(head -c 2 "$file") != PK ]]; then
+              echo "$file is not a bundle"
+              exit 1
+            fi
+            "$MCPB" validate "$file"
+            # validate does not read every member; extracting does, and checks each checksum. Nothing is run.
+            "$MCPB" unpack "$file" "$scratch/bundle" > /dev/null
+            rm -rf "$scratch/bundle"
+          done
+          echo "::$token::"
+          sha256sum -- "${files[@]}" > "$RUNNER_TEMP/SHA256SUMS"
+          cat "$RUNNER_TEMP/SHA256SUMS"
+          {
+            echo 'sums<<END_OF_SUMS'
+            cat "$RUNNER_TEMP/SHA256SUMS"
+            echo 'END_OF_SUMS'
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: validate
+    if: inputs.publish && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The only job that may write. It runs nothing from the artifact or from a repository.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/bundles
+      - name: Create the GitHub Release
+        id: release
+        env:
+          BUNDLES: ${{ runner.temp }}/bundles
+          SUMS: ${{ needs.validate.outputs.sums }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd "$BUNDLES"
+          # Publish exactly the files that were validated, with the bytes they had then.
+          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/SHA256SUMS"
+          sha256sum --check --strict "$RUNNER_TEMP/SHA256SUMS"
+          files=()
+          while read -r _ file; do files+=("$file"); done < "$RUNNER_TEMP/SHA256SUMS"
+          prerelease=false
+          if [[ $TAG == *-* ]]; then prerelease=true; fi
+          if [[ $(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha) != "$GITHUB_SHA" ]]; then
+            echo "::error::tag $TAG no longer points at $GITHUB_SHA"
+            exit 1
+          fi
+          # Fails if the tag is missing or already has a published release; it never creates a tag or replaces a release.
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --prerelease="$prerelease" \
+            "${files[@]}" "$RUNNER_TEMP/SHA256SUMS"
