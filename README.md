@@ -26,8 +26,17 @@ needed for packaging. Publication is a separate, opt-in job.
 
 ## Build
 
-Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Clang 16 or newer.
-From the repository root:
+On Linux x86-64/ARM64 or macOS ARM64, use [mise](https://mise.jdx.dev) 2026.12.21 or newer and Clang 16 or newer.
+mise installs [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), as pinned in `mise.toml`, and
+checks the download against `mise.lock`. From the repository root:
+
+```sh
+mise trust       # once per checkout: allow mise to read mise.toml
+mise install
+```
+
+The commands below expect mise to be [activated in your shell](https://mise.jdx.dev/getting-started.html#activate-mise).
+Without that, prefix each with `mise exec --`. See [Update Blood](docs/releasing.md#update-blood) to change the pin.
 
 ```sh
 blood pkg fetch

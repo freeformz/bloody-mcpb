@@ -54,8 +54,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Blood
-        run: sh scripts/ci/install-blood.sh "$RUNNER_TEMP/blood"
+      # Installs mise.toml's tools and checks each download against mise.lock. No cache, so every run verifies it again.
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: 2026.12.21
+          install_args: --locked
+          cache: false
+      - name: Check that mise.lock matches mise.toml on every platform
+        run: mise lock --check
       - name: Check, lint and test
         run: sh scripts/ci/gate.sh
       - name: Build
@@ -95,8 +101,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Blood
-        run: sh scripts/ci/install-blood.sh "$RUNNER_TEMP/blood"
+      # Installs mise.toml's tools and checks each download against mise.lock. No cache, so every run verifies it again.
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: 2026.12.21
+          install_args: --locked
+          cache: false
+      - name: Check that mise.lock matches mise.toml on every platform
+        run: mise lock --check
       - name: Check, lint and test
         run: sh scripts/ci/gate.sh
       - name: Build

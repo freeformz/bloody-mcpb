@@ -2,6 +2,7 @@ This is a Blood 0.0.19 workspace. The root `bmcpb` executable consumes the publi
 Keep argument parsing, console output and process policy in the executable. Library operations should fail with
 `mcpb.Error` and request only the services they use. Never log key material or resolved user settings.
 
+Run `mise install` first. Without shell activation, use `mise exec -- blood` to run the pinned compiler.
 Use `blood guide`, `blood guide packages`, `blood map --sig` and `blood show --docs` to check installed APIs.
 Run `blood pkg fetch` on a clean checkout. Run `blood check`, `blood test`, `blood lint` and `blood build -o bmcpb`
 from the workspace root. Prefer property tests for invariants and regression tests for interoperability.
