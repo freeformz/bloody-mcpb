@@ -1,16 +1,16 @@
 namespace mcpb
 
 /// Test JSON is written with `'` for `"`.
-fn manifest_q(text: str) -> str {
+priv fn manifest_q(text: str) -> str {
     text.replace("'", "\"")
 }
 
-fn manifest_test_server() -> str {
+priv fn manifest_test_server() -> str {
     manifest_q(r"{'type':'node','entry_point':'server/index.js','mcp_config':{'command':'node'}}")
 }
 
 /// A minimal manifest. `extra` is further members, each starting with a comma.
-fn manifest_sample(version: str, server: str, extra: str) -> str {
+priv fn manifest_sample(version: str, server: str, extra: str) -> str {
     let head = manifest_q("{'manifest_version':'$version','name':'demo','version':'1.0.0','description':'d',")
     let author = manifest_q("'author':{'name':'me'},")
     let key = manifest_q("'server':")
@@ -18,17 +18,17 @@ fn manifest_sample(version: str, server: str, extra: str) -> str {
 }
 
 /// A 0.3 manifest with `extra` members.
-fn manifest_with(extra: str) -> str {
+priv fn manifest_with(extra: str) -> str {
     manifest_sample("0.3", manifest_test_server(), extra)
 }
 
 /// The error message for `text`, or "" when it is valid.
-fn manifest_error(text: str) -> str {
+priv fn manifest_error(text: str) -> str {
     try { let _m = parse_manifest(text)?; "" } catch { Error { message } => message }
 }
 
 /// Each case is extra members and a part of the error they must cause. Returns the cases that did not.
-fn manifest_unrejected(cases: [(str, str)]) -> Vec<str> {
+priv fn manifest_unrejected(cases: [(str, str)]) -> Vec<str> {
     let misses: Vec<str> = []
     for case in cases {
         let message = manifest_error(manifest_with(case.0))
