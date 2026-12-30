@@ -17,6 +17,12 @@ Choose the `.tar.gz` for macOS ARM64, Linux x86-64/ARM64 or Windows x86-64/ARM64
 [checksum](docs/releasing.md#assets), then extract it. The archive contains `bmcpb` (`bmcpb.exe` on Windows),
 these docs and license notices. Raw executables are available separately. Before the first release, build from source.
 
+## GitHub Actions
+
+[Use `bmcpb` in another repository](docs/github-actions.md) to run an existing generator through `$MCPB`,
+pack a staged directory, or publish validated `.mcpb` assets and `SHA256SUMS` to a GitHub Release.
+Packaging needs no write access. Publication is a separate, opt-in job.
+
 ## Build
 
 Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Clang 16 or newer.
