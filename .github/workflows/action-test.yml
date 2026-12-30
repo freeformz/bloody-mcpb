@@ -33,7 +33,9 @@ jobs:
           persist-credentials: false
       - name: Check release guards without publishing
         if: matrix.runner == 'ubuntu-24.04'
-        run: bash tests/publish-mcpb.sh
+        run: |
+          bash tests/publish-mcpb.sh
+          bash tests/action-tags.sh
       - name: Stage an example extension
         run: sh tests/action-smoke.sh stage
       - name: Set up bmcpb and pack

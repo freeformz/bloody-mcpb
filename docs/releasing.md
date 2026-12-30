@@ -42,8 +42,38 @@ new CLI release. Once the release is public:
 2. Update `release_version` and the three SHA-256 pins in `scripts/action/setup.sh` together. Commit the action.
 3. Pin the new action commit in `.github/workflows/publish-mcpb.yml` in a subsequent commit. Update the action and
    publisher references in `docs/github-actions.md`. Preserve the pinned commits on `main` (do not squash them).
-4. Check `action-test` on all three supported runners, including the reusable publisher's dry run, before updating
-   consumers. An action pinned to a particular commit continues to install that revision's selected release.
+4. Merge to `main`. Check that `ci` and `action-test` pass there, on all three supported runners and including the
+   reusable publisher's dry run, before tagging the action or updating consumers. An action pinned to a particular
+   commit continues to install that revision's selected release.
+
+### Tag the action
+
+Action tags are signed, annotated and separate from CLI `v*` tags. They do not trigger the CLI release workflow.
+
+- `action-vMAJOR.MINOR.PATCH` is the action that installs that `bmcpb` version. Never move or recreate it. An
+  action-only fix after tagging is therefore available only by SHA until a new version is tagged.
+- `action-vMAJOR.MINOR` moves to the latest stable patch in its series. Tagging an older patch never moves it backward.
+
+For stable releases, run the [tag helper](../scripts/action/tag.sh) locally. Use a single fetch and push URL for
+`origin` and configure Git to sign and verify tags (for SSH, set `gpg.ssh.allowedSignersFile`). CI tests the helper
+but does not publish tags. Verify the release assets and CI results first (steps 1 and 4); the script checks neither.
+From the repository root, use the version without `v` and replace `COMMIT` with the tested `main` commit SHA:
+
+```fish
+git fetch --no-tags origin main
+bash scripts/action/tag.sh 0.1.2 COMMIT          # preview
+bash scripts/action/tag.sh --push 0.1.2 COMMIT   # sign, then push to origin
+```
+
+The helper checks that the commit is on `origin/main`, that `scripts/action/setup.sh` installs the requested version,
+and that the publisher pins an action with the same setup script. `--push` publishes the fixed tag and any minor tag
+update atomically. If the minor tag changes concurrently, inspect the remote tags and preview again before retrying.
+
+Local tags are left alone. If `git fetch --tags` rejects a moved minor tag, update just that tag:
+
+```sh
+git fetch origin '+refs/tags/action-v0.1:refs/tags/action-v0.1'
+```
 
 ## Dry run
 

@@ -10,6 +10,12 @@ blood test
 
 Unit and property tests live next to the code in `*_tests.blood` files. Property tests use the `verify` package.
 
+## Action release tags
+
+Run `bash tests/action-tags.sh` from the repository root with Git 2.34+ and `ssh-keygen`. The test uses temporary
+repositories and a disposable signing key. It covers patch ordering, backfills, failed pushes and concurrent minor tag
+updates without publishing to GitHub.
+
 ## CLI integration tests
 
 `tests/interop.sh` runs the built `bmcpb` binary. It is a POSIX shell script and needs only the usual Unix tools
