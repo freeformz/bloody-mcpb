@@ -64,8 +64,24 @@ It writes only the manifest. Add the server files it names before using the bund
 
 ### `validate`
 
-A file starting like a ZIP archive is checked as a bundle, anything else as a manifest. For a signed bundle
-only the content is checked, and a note says that the signature was not.
+| `PATH` | Checked |
+|---|---|
+| a directory | `manifest.json` and, if it names a local `icon`, that this is a PNG file in the directory |
+| a file starting like a ZIP archive (a bundle) | entry names and types, the manifest and the same for the icon |
+| any other file | the manifest's schema only; no file it names is looked for |
+
+A local icon is any `icon` that is not an `http://` or `https://` URL. Only its first bytes are read. Unlike the
+reference tool, `validate` does not look for the icon next to a manifest file given by name: pass the directory.
+
+For a directory, symbolic links at `manifest.json` or on the way to the icon are refused. Other files are not
+looked at and `.mcpbignore` is not applied, so `pack` can still refuse a directory that validates.
+
+Nothing is extracted or repacked. `validate` and `info` therefore accept bundles with names that Windows cannot
+hold, such as `aux.js` or `Foo::Bar.3`, which `unpack` and `clean` refuse. Names that are unsafe anywhere, such
+as absolute paths, drive letters, `..`, backslashes, control characters and links, are always refused. Checksums
+of files other than the manifest are not verified.
+
+For a signed bundle only the content is checked, and a note says that the signature was not.
 
 ### `pack`
 

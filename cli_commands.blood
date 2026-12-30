@@ -18,16 +18,20 @@ priv fn init(dir: str, kind: ServerKind, name: Option<str>, author: str, force: 
 }
 
 priv fn validate(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { mcpb.Error, std.sys.IoError } {
-    let target = if is_directory(path)? { std.path.join(path, "manifest.json") } else { path }
-    let data = read_bounded(target, MAX_INPUT_BYTES)?
+    if is_directory(path)? {
+        let manifest = mcpb.validate_directory(path)?
+        say("valid manifest: ${manifest.name} ${manifest.version}")?
+        return
+    }
+    let data = read_bounded(path, MAX_INPUT_BYTES)?
     if !looks_like_zip(data.view_of()) {
-        if data.len() > mcpb.MAX_METADATA_BYTES { fail mcpb.Error { message: "$target: manifest is too large" } }
-        let manifest = mcpb.parse_manifest(utf8(target, data.view_of())?)?
+        if data.len() > mcpb.MAX_METADATA_BYTES { fail mcpb.Error { message: "$path: manifest is too large" } }
+        let manifest = mcpb.parse_manifest(utf8(path, data.view_of())?)?
         say("valid manifest: ${manifest.name} ${manifest.version}")?
         return
     }
     let size = mcpb.unsigned_size(data.view_of())?
-    let manifest = mcpb.inspect(data.view_of()[0..size])?
+    let manifest = mcpb.validate_bundle(data.view_of()[0..size])?
     say("valid bundle: ${manifest.name} ${manifest.version}")?
     if size != data.len() { note_unchecked_signature() }
 }
@@ -110,7 +114,7 @@ priv fn sign(input: str, output: str, files: KeyFiles, force: bool)
     let data = read_bounded(input, MAX_INPUT_BYTES)?
     require_unsigned(input, data.view_of(), "is already signed")?
     // Never put a signature on a bundle the library cannot read.
-    let _ = mcpb.inspect(data.view_of())?
+    let _ = mcpb.validate_bundle(data.view_of())?
     let cert_pem = read_pem(files.cert)?
     let key_pem = read_pem(files.key)?
     let signed = mcpb.sign(data.view_of(), cert_pem, key_pem)?

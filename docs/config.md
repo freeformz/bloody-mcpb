@@ -16,7 +16,7 @@ context.values.insert("api_key", .Text(key))
 match mcpb.resolve_launch(manifest_json, context)? {
     .Ready(launch) => start(launch),           // launch.command, launch.args, launch.env
     .MissingConfig(names) => ask_for(names),   // required options still empty
-    .NoLaunchConfig => host_managed(),         // no server.mcp_config (for example a "uv" server)
+    .NoLaunchConfig => host_managed(),         // no server.mcp_config in a partial manifest
 }
 ```
 

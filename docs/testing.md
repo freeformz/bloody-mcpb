@@ -117,5 +117,5 @@ A minimal v0.4 `manifest.json`:
 
 ## Limitations
 
-- The script is run on macOS. It has not been run on Linux or Windows.
-- Only manifest version 0.4 is exercised.
+- The offline suite runs on macOS and Linux. Windows runners exercise the packaged CLI with a smaller smoke test.
+- The cross-CLI fixtures target 0.4. The Blood tests also cover 0.1–0.3.

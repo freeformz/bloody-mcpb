@@ -206,6 +206,9 @@ priv fn cms_v1_public_key(mut tbs: tls.DerReader, der: [u8]) -> tls.PublicKey fa
         let n = tls.der_uint(der, numbers.expect(der, CMS_INTEGER)?)?
         let e = tls.der_uint(der, numbers.expect(der, CMS_INTEGER)?)?
         numbers.finish()?
+        if !tls.rsa_key_ok(cms_span(der, n), cms_span(der, e)) {
+            fail cms_fail("unsupported RSA public key in version 1 certificate")
+        }
         return tls.PublicKey.Rsa { n, e, form: tls.RsaForm.Rsae }
     }
     if std.bytes.eq(oid, CMS_OID_EC_PUBLIC_KEY) {

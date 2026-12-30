@@ -11,6 +11,8 @@ pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error }
 pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error }
 pub fn clean(data: [u8]) -> Vec<u8> fails { Error }
 pub fn inspect(data: [u8]) -> Manifest fails { Error }
+pub fn validate_directory(directory: str) -> Manifest needs { std.sys.Fs } fails { Error }
+pub fn validate_bundle(data: [u8]) -> Manifest fails { Error }
 ```
 
 - `pack` validates `manifest.json` (the exact bytes it packs) and the icon, and returns the bundle bytes. Writing
@@ -20,6 +22,9 @@ pub fn inspect(data: [u8]) -> Manifest fails { Error }
 - `clean` validates the manifest and the icon, then repacks without excluded files and directory entries. The bundle's own
   `.mcpbignore`, if it carries one, applies too.
 - `inspect` returns the validated manifest without extracting anything.
+- `validate_directory` checks the manifest and local icon without walking the tree or applying exclusions.
+- `validate_bundle` checks what `inspect` does plus the icon. Only its PNG signature is read, not the whole icon.
+  To check all file checksums, unpack the bundle.
 
 None of them accept a signed bundle: remove the signature block first.
 
@@ -44,7 +49,7 @@ here because npm fills nested `.bin` directories with symbolic links, which `pac
 
 ## Icon
 
-When the manifest has an `icon` that is not an `http://` or `https://` URL, `pack` and `clean` require a relative
+When the manifest has an `icon` that is not an `http://` or `https://` URL, both validation functions, `pack` and `clean` require a relative
 path, without `${__dirname}`, to a PNG file (checked by its signature). Unlike the reference tool, which looks in the
 source directory, the file must also be part of the bundle: an excluded icon is an error. The `icons` list is not
 checked, as in the reference tool.
@@ -60,7 +65,8 @@ stored when that is not smaller.
 - Entry paths must be relative and normalized: no `..`, `.`, empty segments, backslashes or control characters.
 - So that a bundle extracts the same way on Windows, paths containing `:<>"|?*` characters, names ending in a dot or space, and
   reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`, `LPT0`-`LPT9` and the
-  superscript `¹²³` forms, in any case and with any extension) are refused on every platform, by `pack` too.
+  superscript `¹²³` forms, in any case and with any extension) are refused by `pack`, `unpack` and `clean`.
+  `inspect` and `validate_bundle` allow nonportable names but still reject drive letters and unsafe paths.
   Entry names always use `/`; filesystem paths use the host's separators.
 - Link and special-file entries, and paths used as both a file and a directory, are refused.
 - All of this is checked before `unpack` writes anything. Files are created exclusively, and the destination is
@@ -83,6 +89,5 @@ stored when that is not smaller.
 - Neither `pack` nor `clean` checks that the entry point or other files the manifest names, apart from `icon`, are
   present.
 - Empty directories are not packed, though `unpack` creates directory entries made by other tools.
-- Windows behaviour has not been tested on Windows.
 - Permission bits are not available from in-memory filesystem layers, where files get `0644`.
 - Another process changing the source or destination tree during `pack` or `unpack` is not defended against.

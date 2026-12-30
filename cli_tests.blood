@@ -91,6 +91,37 @@ test "pack, inspect and unpack a directory" {
     }
 }
 
+test "validate checks the icon of a directory and of a bundle, but not of a manifest file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        fixture()?
+        let manifest = std.sys.Fs.read_text("/ext/manifest.json")?
+        let named = manifest.replace("\"manifest_version\"", "\"icon\": \"icon.png\", \"manifest_version\"")
+        std.sys.write_text("/ext/manifest.json", named)?
+        assert run(["validate", "/ext/manifest.json"]) == 0
+        assert run(["validate", "/ext"]) == 1
+        assert stderr()?.contains("icon.png: not found")
+
+        std.sys.write_text("/ext/icon.png", "not a PNG")?
+        assert run(["validate", "/ext"]) == 1
+        assert stderr()?.contains("not a PNG")
+
+        let png: Vec<u8> = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
+        std.sys.Fs.write("/ext/icon.png", png)?
+        let _ = stdout()?
+        assert run(["validate", "/ext"]) == 0
+        assert stdout()?.starts_with("valid manifest: demo ")
+        assert run(["pack", "/ext", "/icon.mcpb"]) == 0
+        assert run(["validate", "/icon.mcpb"]) == 0
+
+        let archive = zip.Archive.from_bytes(std.sys.Fs.read("/icon.mcpb")?.view_of())?
+        archive.put("icon.png", std.bytes.of_str("not a PNG").view_of(), .Stored)?
+        std.sys.Fs.write_atomic("/bad-icon.mcpb", archive.to_bytes())?
+        let _ = stderr()?
+        assert run(["validate", "/bad-icon.mcpb"]) == 1
+        assert stderr()?.contains("not a PNG")
+    }
+}
+
 test "pack refuses to replace a file it would pack into itself" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         fixture()?

@@ -104,7 +104,7 @@ priv fn write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.Io
     try { std.sys.Fs.write_all(fd, data)? } catch {
         error => {
             std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.remove(path)?
+            std.sys.Fs.remove(path) ?? () // Preserve the original write error even if cleanup also fails.
             fail error
         }
     }

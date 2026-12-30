@@ -431,3 +431,203 @@ test "property: cleaning is idempotent and keeps no excluded file" {
         ok
     }
 }
+
+priv fn refuses_directory(directory: str, reason: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = validate_directory(directory)?
+        false
+    } catch {
+        Error { message } => message.contains(reason),
+    }
+}
+
+priv fn refuses_bundle(data: [u8], reason: str) -> bool {
+    try {
+        let _ = validate_bundle(data)?
+        false
+    } catch {
+        Error { message } => message.contains(reason),
+    }
+}
+
+priv fn refuses_inspect(data: [u8]) -> bool {
+    try {
+        let _ = inspect(data)?
+        false
+    } catch {
+        Error { .. } => true,
+    }
+}
+
+test "validate_directory checks the manifest and a local icon" {
+    provide { std.sys.MemFs } {
+        put_extension("/src")?
+        assert validate_directory("/src")?.name == "demo"
+        std.sys.Fs.make_dir_all("/src/assets")?
+        std.sys.Fs.write("/src/assets/icon.png", png())?
+        for icon in ["assets/icon.png", "server/../assets//icon.png", "https://example.com/i.png"] {
+            put_file("/src/manifest.json", manifest_with_icon(icon))?
+            assert validate_directory("/src")?.icon == icon
+        }
+        put_file("/src/short.png", "PNG")?
+        for (icon, reason) in [
+            ("missing.png", "not found"),
+            ("server/index.js/icon.png", "not a directory"),
+            ("assets", "not a regular file"),
+            ("server/index.js", "not a PNG"),
+            ("short.png", "not a PNG"),
+            ("/src/assets/icon.png", "relative to the bundle root"),
+            (r"${__dirname}/assets/icon.png", "__dirname"),
+            ("../src/assets/icon.png", "outside the bundle"),
+            (r"assets\\icon.png", "backslash"),
+        ] {
+            put_file("/src/manifest.json", manifest_with_icon(icon))?
+            assert refuses_directory("/src", reason)
+        }
+        put_file("/src/manifest.json", "{}")?
+        assert refuses_directory("/src", "manifest_version")
+        assert refuses_directory("/src/short.png", "not a directory")
+        assert refuses_directory("/absent", "not found")
+        std.sys.Fs.remove_tree("/src/manifest.json")?
+        assert refuses_directory("/src", "not found")
+    }
+}
+
+test "validate_directory follows no link below the directory" {
+    provide { std.sys.MemFs } {
+        put_extension("/src")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/icon.png", png())?
+        std.sys.Fs.symlink("/outside", "/src/assets")?
+        std.sys.Fs.symlink("/outside/icon.png", "/src/icon.png")?
+        for icon in ["assets/icon.png", "icon.png"] {
+            put_file("/src/manifest.json", manifest_with_icon(icon))?
+            assert refuses_directory("/src", "symbolic link")
+        }
+        std.sys.Fs.make_dir_all("/linked")?
+        std.sys.Fs.symlink("/src/manifest.json", "/linked/manifest.json")?
+        assert refuses_directory("/linked", "symbolic link")
+    }
+}
+
+test "validate_directory reads an icon on a real filesystem without following links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("mcpb")?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let source = temp.join("src")?
+        put_extension(source)?
+        std.sys.Fs.write("$source/real.png", png())?
+        std.sys.Fs.symlink("$source/real.png", "$source/link.png")?
+        put_file("$source/manifest.json", manifest_with_icon("real.png"))?
+        assert validate_directory(source)?.icon == "real.png"
+        put_file("$source/manifest.json", manifest_with_icon("link.png"))?
+        assert refuses_directory(source, "symbolic link")
+    }
+}
+
+test "validate_bundle checks that a local icon is a PNG in the bundle" {
+    assert validate_bundle(bundle_of([])?.view_of())?.name == "demo"
+    let good = icon_bundle("./assets/icon.png", png().view_of())?
+    assert validate_bundle(good.view_of())?.icon == "./assets/icon.png"
+    let url = icon_bundle("https://example.com/i.png", [])?
+    assert validate_bundle(url.view_of())?.name == "demo"
+    for (icon, body, reason) in [
+        ("other.png", png(), "not in the bundle"),
+        ("assets", png(), "not in the bundle"),
+        ("assets/icon.png", std.bytes.of_str("GIF89a, not a PNG"), "not a PNG"),
+        ("assets/icon.png", std.bytes.of_str("PNG"), "not a PNG"),
+        ("../icon.png", png(), "outside the bundle"),
+    ] {
+        let data = icon_bundle(icon, body.view_of())?
+        assert refuses_bundle(data.view_of(), reason)
+        // `inspect` leaves the icon alone.
+        assert inspect(data.view_of())?.name == "demo"
+    }
+}
+
+test "validate_bundle reads the signature of a deflated icon" {
+    for (first, valid) in [(png(), true), (std.bytes.of_str("not a png"), false)] {
+        let body = first.clone()
+        for _ in 0..100_000 { body.push(0) }
+        let archive = zip.Archive.new()
+        archive.put("manifest.json", std.bytes.of_str(manifest_with_icon("icon.png")).view_of(), .Deflated)?
+        archive.put("icon.png", body.view_of(), .Deflated)?
+        let data = archive.to_bytes()
+        assert data.len() < body.len()
+        assert refuses_bundle(data.view_of(), "not a PNG") != valid
+    }
+}
+
+test "inspect and validate_bundle accept names that only Windows cannot hold" {
+    provide { std.sys.MemFs } {
+        for path in [
+            "aux.js", "lib/Foo::Bar.3", "ab:c", "1:x", "lib/C:", "a<b>", "what?", "a*b|c", "say \"x\"", "trailing.",
+            "trailing ", "dir./f", "CON", "lib/Nul.tar.gz", "COM0",
+        ] {
+            let data = bundle_of([path.clone()])?
+            assert inspect(data.view_of())?.name == "demo"
+            assert validate_bundle(data.view_of())?.name == "demo"
+            assert refuses_unpack(data.view_of())?
+            assert refuses_clean(data.view_of(), "bundle path")
+        }
+    }
+}
+
+test "inspect and validate_bundle refuse entries that are unsafe anywhere" {
+    for path in [
+        "../evil", "a/../../evil", "/etc/passwd", "a//b", "./a", "a/.", "a\\b", "C:/x", "c:x", "Z:", "bad\nname",
+        "a\u{7f}",
+    ] {
+        let data = bundle_of([path.clone()])?
+        assert refuses_inspect(data.view_of())
+        assert refuses_bundle(data.view_of(), "")
+    }
+    assert refuses_inspect(bundle_of(["a", "a/b"])?.view_of())
+}
+
+// Whatever `unpack` accepts, `inspect` accepts too: the portable rules only add to the safe ones.
+test "property: portable names are safe names" {
+    verify.property(seed: 25, trials: 500) { mut t =>
+        let letters = ["a", "C", "N", "U", ".", " ", "/", ":", "\\", "?"]
+        let path = ""
+        for _ in 0..t.pick(10) { path.push(letters[t.pick(letters.len())]) }
+        let portable = (try check_path(path)).is_ok()
+        let safe = (try check_safe_path(path)).is_ok()
+        safe || !portable
+    }
+}
+
+priv fn icon_named_bundle(body: [u8], method: zip.Method) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("manifest.json", std.bytes.of_str(manifest_with_icon("icon.png")).view_of(), .Deflated)?
+    archive.put("icon.png", body, method)?
+    archive.to_bytes()
+}
+
+// A bundle's icon is accepted exactly when it starts with the PNG signature, however it is stored.
+test "property: validate_bundle accepts exactly the icons that start as PNG files" {
+    verify.property(seed: 26, trials: 200) { mut t =>
+        let body = png()
+        body.truncate(t.pick(body.len() + 1))
+        for _ in 0..t.pick(40) { body.push(t.pick(3).to_u8()) }
+        if body.len() > 0 && t.pick(3) == 0 {
+            let at = t.pick(body.len())
+            body[at] = t.pick(256).to_u8()
+        }
+        let signature = png()
+        let is_png = body.len() >= 8
+        if is_png {
+            for i in 0..8 {
+                if body[i] != signature[i] { is_png = false }
+            }
+        }
+        let method: zip.Method = if t.pick(2) == 0 { .Stored } else { .Deflated }
+        // A bundle that could not be built is empty, which fails either expectation below.
+        let data = icon_named_bundle(body.view_of(), method) ?? []
+        if is_png {
+            (try validate_bundle(data.view_of())).is_ok()
+        } else {
+            refuses_bundle(data.view_of(), "not a PNG")
+        }
+    }
+}

@@ -61,8 +61,8 @@ macOS Gatekeeper and Windows SmartScreen may warn about unsigned downloads.
 | Platform | Built on | Needs | Notes |
 |---|---|---|---|
 | `macos-arm64` | `macos-15` | macOS 15 or later | |
-| `linux-x86_64` | `ubuntu-24.04` | glibc 2.39 (Ubuntu 24.04), x86-64-v3 (AVX2) | |
-| `linux-arm64` | `ubuntu-24.04-arm` | glibc 2.39 (Ubuntu 24.04) | |
+| `linux-x86_64` | `ubuntu-24.04` | Ubuntu 24.04 (tested), x86-64-v3 (AVX2) | |
+| `linux-arm64` | `ubuntu-24.04-arm` | Ubuntu 24.04 (tested) | |
 | `windows-x86_64` | `windows-2025` | x86-64-v3 (AVX2) | Experimental |
 | `windows-arm64` | `windows-11-arm` | Windows 11 | Experimental |
 
@@ -74,10 +74,7 @@ Not built:
 
 ### Linux
 
-Linux builds run directly on the Ubuntu runners, so the released executables need a recent glibc. An AlmaLinux 8
-container would lower that requirement, but on its glibc 2.28 Blood cannot start a process in another directory, and
-`blood pkg fetch` fails with `pkg: /usr/bin/git failed`. An AlmaLinux 9 container (glibc 2.34) did not have this problem
-in a local arm64 trial; it is the route to try if older distributions need support.
+Linux builds run directly on Ubuntu 24.04. Older distributions may work but are not part of the test matrix.
 
 ### Windows
 

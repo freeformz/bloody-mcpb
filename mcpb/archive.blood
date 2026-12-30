@@ -14,6 +14,7 @@ pub const MAX_PATH_BYTES: u64 = 1_024
 pub const MAX_METADATA_BYTES: u64 = 1_048_576
 
 priv const MAX_NAME_BYTES: u64 = 255
+priv const PNG_SIGNATURE: [u8; 8] = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
 priv const MANIFEST_PATH: str = "manifest.json"
 priv const IGNORE_PATH: str = ".mcpbignore"
 
@@ -26,6 +27,13 @@ priv const TYPE_DIR: u32 = 0o040000
 priv const PERMISSIONS: u32 = 0o777
 priv const DEFAULT_PERMISSIONS: u32 = 0o644
 priv const OWNER_READ_WRITE: u32 = 0o600
+
+// Which entry names to accept. Only writing files or a new bundle needs them to be portable.
+@derive(Copy)
+priv enum Names {
+    Portable
+    Safe
+}
 
 // A validated bundle entry. Directory entries have their trailing "/" removed from `path`.
 priv struct Member {
@@ -49,8 +57,7 @@ priv struct Bundle {
 /// Symbolic links, special files and names that cannot be unpacked on every platform are refused unless
 /// excluded. A local `icon` in the manifest must be a PNG file that ends up in the bundle.
 pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let root = stat_following(directory)?
-    if root.kind != std.sys.FileKind.Dir { fail Error { message: "not a directory: $directory" } }
+    require_directory(directory)?
     let ignore = Ignore.defaults()
     let ignore_file = host_path(directory, IGNORE_PATH)
     if path_exists(ignore_file)? {
@@ -87,7 +94,7 @@ pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
 /// permission bits, always readable and writable by their owner and subject to the umask. If extraction fails,
 /// `directory` is removed again.
 pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error } {
-    let bundle = read_bundle(data)?
+    let bundle = read_bundle(data, .Portable)?
     if directory.is_empty() { fail Error { message: "no destination directory given" } }
     create_new_directory(directory)?
     errdefer remove_quietly(directory)
@@ -108,7 +115,7 @@ pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error } {
 ///
 /// Unlike the reference tool it neither rewrites `manifest.json` nor prunes development dependencies.
 pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
-    let bundle = read_bundle(data)?
+    let bundle = read_bundle(data, .Portable)?
     let ignore = Ignore.defaults()
     // Members parallel the archive's entries, and directory entries keep their "/" there, so these find only files.
     if bundle.archive.find(IGNORE_PATH) is .Some(i) {
@@ -136,9 +143,45 @@ pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
 }
 
 /// Read and validate the manifest of an unsigned bundle without extracting it.
+///
+/// Names that only Windows cannot hold, such as `aux.js` or `Foo::Bar.3`, are accepted: nothing is written. Entries that
+/// are unsafe anywhere are refused. The icon is not checked; see [[validate_bundle]].
 pub fn inspect(data: [u8]) -> Manifest fails { Error } {
-    let bundle = read_bundle(data)?
+    let bundle = read_bundle(data, .Safe)?
     read_manifest(bundle)?
+}
+
+/// Validate an unsigned bundle without extracting or repacking it: what [[inspect]] checks and, when the manifest
+/// names a local `icon`, that the bundle holds it as a PNG file. Only the first bytes of the icon are
+/// decompressed, so neither its checksum nor that of any file but the manifest is verified.
+///
+/// Like [[inspect]], this accepts names that [[unpack]] and [[clean]] refuse because Windows cannot hold them.
+pub fn validate_bundle(data: [u8]) -> Manifest fails { Error } {
+    let bundle = read_bundle(data, .Safe)?
+    let manifest = read_manifest(bundle)?
+    let icon = icon_path(manifest.icon)?
+    if !icon.is_empty() {
+        let .Some(i) = bundle.archive.find(icon) else {
+            fail Error { message: "icon file is not in the bundle: $icon" }
+        }
+        check_png(entry_prefix(bundle, bundle.members[i], PNG_SIGNATURE.len())?.view_of(), icon)?
+    }
+    manifest
+}
+
+/// Validate the extension in `directory` without packing it: its `manifest.json` and, when the manifest names a
+/// local `icon`, that this is a PNG file inside the directory. No more of the icon is read than its signature.
+///
+/// Symbolic links at `manifest.json` or anywhere on the way to the icon are refused, as [[pack]] refuses them.
+/// No other file is looked at and `.mcpbignore` is not applied, so [[pack]] may still refuse the directory.
+pub fn validate_directory(directory: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    require_directory(directory)?
+    let _ = stat_unlinked(directory, MANIFEST_PATH)?
+    let bytes = read_file(host_path(directory, MANIFEST_PATH), MAX_METADATA_BYTES)?
+    let manifest = parse_manifest(utf8(bytes, MANIFEST_PATH)?)?
+    let icon = icon_path(manifest.icon)?
+    if !icon.is_empty() { check_icon_file(directory, icon)? }
+    manifest
 }
 
 priv fn reader_options() -> zip.Options {
@@ -151,7 +194,7 @@ priv fn reader_options() -> zip.Options {
     }
 }
 
-priv fn read_bundle(data: [u8]) -> Bundle fails { Error } {
+priv fn read_bundle(data: [u8], names: Names) -> Bundle fails { Error } {
     if unsigned_size(data)? != data.len {
         fail Error { message: "the bundle is signed: remove the signature block first" }
     }
@@ -164,7 +207,10 @@ priv fn read_bundle(data: [u8]) -> Bundle fails { Error } {
         let is_dir = entries[i].path.ends_with("/")
         let end = entries[i].path.len() - (if is_dir { 1 } else { 0 })
         let path = entries[i].path[0..end].clone()
-        check_path(path)?
+        match names {
+            .Portable => check_path(path)?
+            .Safe => check_safe_path(path)?
+        }
         let host = entries[i].version_made_by >> 8
         let mode: u32 = if host == HOST_UNIX || host == HOST_DARWIN { entries[i].external_attrs >> 16 } else { 0 }
         let kind = mode & TYPE_MASK
@@ -208,8 +254,8 @@ priv fn sorted_holds(sorted: Vec<str>, path: str) -> bool {
     }
 }
 
-// Accept only relative, normalized paths that name the same file on every platform, Windows included.
-priv fn check_path(path: str) fails { Error } {
+// Accept only relative, normalized paths that cannot lead outside a destination on any platform.
+priv fn check_safe_path(path: str) fails { Error } {
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         fail Error { message: "empty or overlong path in bundle" }
     }
@@ -218,9 +264,11 @@ priv fn check_path(path: str) fails { Error } {
         if b < 0x20 || b == 0x7f || b == '\\' {
             fail Error { message: "control character or backslash in bundle path" }
         }
-        // Reject drive letters, alternate data streams and other characters Windows cannot store in a file name.
-        if b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
-            fail Error { message: "invalid Windows filename character in bundle path: $path" }
+    }
+    if path.len() >= 2 && path.byte(1) == ':' {
+        let drive = path.byte(0)
+        if (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z') {
+            fail Error { message: "drive letter in bundle path: $path" }
         }
     }
     // A leading, trailing or doubled "/" shows up as an empty segment.
@@ -228,6 +276,20 @@ priv fn check_path(path: str) fails { Error } {
         if segment.is_empty() || segment == "." || segment == ".." || segment.len() > MAX_NAME_BYTES {
             fail Error { message: "unsafe bundle path: $path" }
         }
+    }
+}
+
+// Accept only safe paths that also name the same file on every platform, Windows included.
+priv fn check_path(path: str) fails { Error } {
+    check_safe_path(path)?
+    // Windows cannot store these in a file name; ":" would address an alternate data stream.
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            fail Error { message: "invalid Windows filename character in bundle path: $path" }
+        }
+    }
+    for segment in path.split("/") {
         // Windows silently strips these, so the file created would have another name.
         if segment.ends_with(".") || segment.ends_with(" ") {
             fail Error { message: "name ends in a dot or space in bundle path: $path" }
@@ -278,14 +340,69 @@ priv fn icon_path(icon: str) -> str fails { Error } {
 }
 
 priv fn check_png(bytes: [u8], path: str) fails { Error } {
-    let signature: [u8; 8] = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
-    let png = bytes.len() >= signature.len()
+    let png = bytes.len() >= PNG_SIGNATURE.len()
     if png {
-        for i in 0..signature.len() {
-            if bytes[i] != signature[i] { png = false }
+        for i in 0..PNG_SIGNATURE.len() {
+            if bytes[i] != PNG_SIGNATURE[i] { png = false }
         }
     }
     if !png { fail Error { message: "icon is not a PNG file: $path" } }
+}
+
+// Check the icon at the bundle path `icon` under `root`, without following links or reading it whole.
+priv fn check_icon_file(root: str, icon: str) needs { std.sys.Fs } fails { Error } {
+    // On Windows a name that is not portable may open a device, or another file than the one named.
+    if std.path.host_flavor() == std.path.PathFlavor.Windows { check_path(icon)? } else { check_safe_path(icon)? }
+    if stat_unlinked(root, icon)?.kind != std.sys.FileKind.File {
+        fail Error { message: "icon is not a regular file: $icon" }
+    }
+    check_png(read_prefix(host_path(root, icon), PNG_SIGNATURE.len())?.view_of(), icon)?
+}
+
+// The metadata of the bundle path `relative` under `root`, refusing a symbolic link anywhere below `root`.
+priv fn stat_unlinked(root: str, relative: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let full = "$root"
+    for segment in relative.split("/") {
+        full = std.path.join_in(std.path.host_flavor(), full, segment)
+        if stat_entry(full)?.kind == std.sys.FileKind.Symlink {
+            fail Error { message: "symbolic link in bundle path: $relative" }
+        }
+    }
+    stat_entry(full)?
+}
+
+// The first `count` bytes of a regular file, or all of a shorter one, never followed through a symbolic link.
+priv fn read_prefix(path: str, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        let os_path = std.path.OsPath.from_str(path)
+        let fd = std.sys.Fs.open_os(os_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if stat.kind != std.sys.FileKind.File { fail Error { message: "not a regular file: $path" } }
+        std.sys.Fs.read_exact_at(fd, 0, if stat.len < count { stat.len } else { count })?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+        _ => ?,
+    }
+}
+
+// The first `count` bytes of an entry, or all of a shorter one, without decompressing the rest.
+priv fn entry_prefix(bundle: Bundle, member: Member, count: u64) -> Vec<u8> fails { Error } {
+    let entries = bundle.archive.entries()
+    let raw: [u8] = entries[member.index].raw_compressed.view_of()
+    match entries[member.index].method {
+        .Stored => raw[0..if raw.len() < count { raw.len() } else { count }].to_vec()
+        .Deflated => {
+            let out: Vec<u8> = []
+            let options = std.compress.deflate.Options { max_out: count }
+            try {
+                let _ = std.compress.deflate.inflate_prefix_into(raw, options, std.compress.deflate.WINDOW, mut out)?
+            } catch {
+                e => fail Error { message: "cannot read ${member.path} from the bundle: ${e}" },
+            }
+            out
+        }
+    }
 }
 
 // The filesystem path of the bundle path `relative` under `root`, with the host's separators.
@@ -414,6 +531,12 @@ priv fn stat_entry(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error
 priv fn stat_following(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
     try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
         std.sys.IoError { kind, path: at } => fail io_failure(kind, at),
+    }
+}
+
+priv fn require_directory(directory: str) needs { std.sys.Fs } fails { Error } {
+    if stat_following(directory)?.kind != std.sys.FileKind.Dir {
+        fail Error { message: "not a directory: $directory" }
     }
 }
 
