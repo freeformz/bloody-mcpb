@@ -50,6 +50,20 @@ test "help and version warn about the cryptography and exit 0" {
     }
 }
 
+test "help and version exit 1 when standard output is full" {
+    provide { std.sys.MemFs, std.sys.Stdio.Full } {
+        assert run(["--help"]) == 1
+        assert run(["--version"]) == 1
+    }
+}
+
+test "help and version exit 0 when standard output is a broken pipe" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        assert run(["--help"]) == 0
+        assert run(["--version"]) == 0
+    }
+}
+
 test "usage errors exit 2" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         assert run([]) == 2
@@ -214,21 +228,34 @@ test "write_output replaces only with force and writes exactly the bytes" {
 }
 
 test "printable output has no control or direction characters and keeps the others" {
+    // Which list a character is drawn from, not the code under test, says what becomes of it.
+    let hazards: [u32] = [
+        0x00, 0x09, 0x0A, 0x0D, 0x1B, 0x1F, 0x7F, 0x80, 0x85, 0x9B, 0x9F, 0x061C, 0x200E, 0x200F, 0x2028, 0x2029,
+        0x202A, 0x202E, 0x2066, 0x2069,
+    ]
+    let ordinary: [u32] = [
+        0x20, '?', 'a', 0x7E, 0xA0, 'é', 'λ', 'Ж', 'ש', 0x061B, 0x061D, 'م', 'に', '中', '한', 0x200D, 0x2010, 0x2027,
+        0x202F, 0x2065, 0x206A, 0x1F600,
+    ]
     verify.property(seed: 23, trials: 300) { mut t =>
         let text = ""
-        let safe = ""
+        let expected = ""
         for _ in 0..t.pick(32) {
-            let c = t.pick(8304).to_u32()
+            let hazard = t.pick(2) == 1
+            let c = if hazard { hazards[t.pick(hazards.len())] } else { ordinary[t.pick(ordinary.len())] }
             std.text.push_char(mut text, std.text.Char(c))
-            if is_unsafe(c) { safe.push("?") } else { std.text.push_char(mut safe, std.text.Char(c)) }
+            std.text.push_char(mut expected, std.text.Char(if hazard { '?' } else { c }))
         }
         let shown = printable(text)
-        let clean = true
-        for c: u32 in shown.chars() {
-            if c < 32 || c == 127 || c == 0x1B || c == 0x202E || c == 0x2066 { clean = false }
-        }
-        clean && shown == safe && printable(shown) == shown
+        shown == expected && printable(shown) == shown
     }
+}
+
+test "printable replaces the Arabic letter mark and other hazards but keeps multilingual text" {
+    assert printable("abc\u{061C}def") == "abc?def"
+    assert printable("Café, Ελληνικά, Привет, مرحبا, שלום, 中文, 日本語") == "Café, Ελληνικά, Привет, مرحبا, שלום, 中文, 日本語"
+    assert printable("a\nb\r\tc\u{1B}[31m\u{7F}\u{9B}") == "a?b??c?[31m??"
+    assert printable("x\u{200E}\u{200F}\u{202E}\u{2066}y\u{2069}\u{2028}\u{2029}") == "x????y???"
 }
 
 test "a bundle's default unpack directory is its name without the suffix" {

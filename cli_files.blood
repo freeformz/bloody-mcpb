@@ -124,12 +124,7 @@ priv fn or_dash(text: str) -> str {
 priv fn printable(text: str) -> str {
     let out = ""
     for c: u32 in text.chars() {
-        if is_unsafe(c) { out.push("?") } else { std.text.push_char(mut out, std.text.Char(c)) }
+        if std.text.is_term_hazard(c) { out.push("?") } else { std.text.push_char(mut out, std.text.Char(c)) }
     }
     out
-}
-
-priv fn is_unsafe(c: u32) -> bool {
-    c < 32 || (c >= 127 && c < 160) || (c >= 0x200E && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E)
-        || (c >= 0x2066 && c <= 0x2069)
 }
