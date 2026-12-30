@@ -56,6 +56,9 @@ jobs:
           persist-credentials: false
       - name: Install Blood
         run: sh scripts/ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Test action setup, input guards and packing
+        if: matrix.platform == 'linux-x86_64'
+        run: bash tests/action.sh
       - name: Check, lint and test
         run: sh scripts/ci/gate.sh
       - name: Build

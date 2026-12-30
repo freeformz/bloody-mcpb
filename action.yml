@@ -1,0 +1,44 @@
+# Build bmcpb from the source of the ref this action is used at, so the ref is the version pin, and put it on PATH.
+# No release is downloaded. Runs on Linux x86-64 and ARM64 and on macOS ARM64 runners.
+#
+#   - uses: freeformz/bloody-mcpb@<commit SHA>
+#   - run: '"$MCPB" validate manifest.json'
+#
+# With bundle-dir and output, it also packs one bundle and validates it. Relative paths start at the workspace.
+name: Set up bmcpb
+description: >-
+  Build the bmcpb MCP Bundle tool, set MCPB and PATH for later steps and optionally pack and validate one bundle.
+  Blood's cryptography is pre-alpha and unaudited: do not use bmcpb signatures for production or trust decisions.
+
+inputs:
+  bundle-dir:
+    description: Extension directory to pack. Requires output.
+    required: false
+    default: ""
+  output:
+    description: >-
+      New .mcpb file to write. Requires bundle-dir. Its parent directory must exist, the file must not, and it must be
+      outside bundle-dir.
+    required: false
+    default: ""
+
+outputs:
+  path:
+    description: Absolute path of the bmcpb executable.
+    value: ${{ steps.setup.outputs.path }}
+  version:
+    description: bmcpb version, without a leading "v".
+    value: ${{ steps.setup.outputs.version }}
+  bundle:
+    description: Absolute path of the packed bundle, or empty when nothing was packed.
+    value: ${{ steps.setup.outputs.bundle }}
+
+runs:
+  using: composite
+  steps:
+    - id: setup
+      shell: bash
+      env:
+        INPUT_BUNDLE_DIR: ${{ inputs.bundle-dir }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/action/setup.sh"
