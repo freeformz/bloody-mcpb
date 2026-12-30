@@ -6,6 +6,12 @@ priv struct ConfigOption {
     default: Option<ConfigValue>,
 }
 
+priv fn config_parse(manifest_json: str) -> std.json.Doc fails { Error } {
+    try { std.json.Doc.parse(manifest_json)? } catch {
+        bad => fail Error { message: "manifest is not valid JSON at byte ${bad.offset()}" },
+    }
+}
+
 priv fn config_require_object(node: std.json.DocNode, path: str) fails { Error } {
     if !node.is_object() { fail Error { message: "$path must be an object" } }
 }

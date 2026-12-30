@@ -34,7 +34,8 @@ priv enum IgnoreToken {
 /// Rules with no patterns: nothing is excluded.
 pub fn Ignore.new() -> Ignore { Ignore { rules: [] } }
 
-/// The exclusions every bundle gets before its `.mcpbignore` is applied. Production `node_modules` stay included.
+/// The exclusions every bundle gets before its `.mcpbignore` is applied. Production `node_modules` stay included, but
+/// `.bin` and `.cache` are dropped at every depth: npm fills nested `.bin` directories with symbolic links.
 pub fn Ignore.defaults() -> Ignore {
     let rules = Ignore.new()
     rules.add("""
@@ -57,8 +58,8 @@ pub fn Ignore.defaults() -> Ignore {
         .nycrc
         .babelrc
         .pnp.*
-        node_modules/.cache
-        node_modules/.bin
+        **/node_modules/.cache
+        **/node_modules/.bin
         *.map
         .env.local
         .env.*.local
@@ -76,9 +77,12 @@ pub fn Ignore.defaults() -> Ignore {
 }
 
 /// Append the patterns of an ignore file: one per line, surrounding whitespace trimmed, blank lines and
-/// lines starting with `#` skipped. They take precedence over the rules already present.
+/// lines starting with `#` skipped, as is a leading byte order mark. They take precedence over the rules already
+/// present.
 pub fn Ignore.add(mut ignore: Ignore, text: str) {
-    for raw in text.lines() {
+    let start: u64 = if text.starts_with("\u{FEFF}") { "\u{FEFF}".len() } else { 0 }
+    let body = text[start..text.len()].clone()
+    for raw in body.lines() {
         let line = raw.trim()
         if line.is_empty() || line.starts_with("#") { continue }
         if parse_rule(line) is .Some(rule) { ignore.rules.push(move rule) }

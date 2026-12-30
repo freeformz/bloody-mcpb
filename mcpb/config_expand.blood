@@ -92,11 +92,8 @@ priv fn config_add_directory(mut variables: Map<str, ConfigValue>, name: str, pa
     if path is .Some(value) { variables.insert(name.clone(), .Text(value.clone())) }
 }
 
-/// The variables placeholders can name. Defaults may use the built-in variables, but not other options.
-priv fn config_variables(
-    context: LaunchContext,
-    options: Map<str, ConfigOption>,
-) -> Map<str, ConfigValue> fails { Error } {
+/// The variables every string can name, including `default` values.
+priv fn config_builtins(context: LaunchContext) -> Map<str, ConfigValue> {
     let variables: Map<str, ConfigValue> = Map.new()
     variables.insert("__dirname", .Text(context.bundle_dir.clone()))
     variables.insert("pathSeparator", .Text(context.platform.path_separator()))
@@ -105,31 +102,49 @@ priv fn config_variables(
     config_add_directory(mut variables, "DESKTOP", context.desktop)
     config_add_directory(mut variables, "DOCUMENTS", context.documents)
     config_add_directory(mut variables, "DOWNLOADS", context.downloads)
+    variables
+}
 
+/// The expanded defaults of the options not in `supplied`, keyed by option name. Defaults see only the built-in
+/// variables, never other options.
+priv fn config_expand_defaults(
+    builtins: Map<str, ConfigValue>,
+    options: Map<str, ConfigOption>,
+    supplied: Map<str, ConfigValue>,
+) -> Map<str, ConfigValue> fails { Error } {
     let budget = CONFIG_MAX_EXPANDED_BYTES
     let defaults: Map<str, ConfigValue> = Map.new()
     for name in options.keys_view() {
-        if context.values.contains(name) { continue }
+        if supplied.contains(name) { continue }
         let .Some(option) = options.get_view(name) else { continue }
         let .Some(fallback) = option.default else { continue }
         let expanded: ConfigValue = match fallback {
-            .Text(text) => .Text(config_expand(variables, text, mut budget)?),
+            .Text(text) => .Text(config_expand(builtins, text, mut budget)?),
             .Number(number) => .Number(number),
             .Bool(flag) => .Bool(flag),
             .List(items) => {
                 let selections: Vec<str> = []
                 for item in items {
-                    selections.push(config_expand(variables, item, mut budget)?)
+                    selections.push(config_expand(builtins, item, mut budget)?)
                 }
                 .List(selections)
             },
         }
-        defaults.insert("user_config.$name", expanded)
+        defaults.insert(name.clone(), expanded)
     }
-    for (name, value) in move defaults.into_entries() {
-        variables.insert(name, value)
-    }
+    defaults
+}
 
+/// The variables the launch configuration can name: the built-ins, the defaults, then the user's values.
+priv fn config_variables(
+    context: LaunchContext,
+    options: Map<str, ConfigOption>,
+) -> Map<str, ConfigValue> fails { Error } {
+    let variables = config_builtins(context)
+    let defaults = config_expand_defaults(variables, options, context.values)?
+    for (name, value) in move defaults.into_entries() {
+        variables.insert("user_config.$name", value)
+    }
     for name in context.values.keys_view() {
         let .Some(value) = context.values.get_view(name) else { continue }
         variables.insert("user_config.$name", value.to_owned())

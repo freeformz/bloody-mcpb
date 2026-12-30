@@ -35,9 +35,12 @@ ignore.excludes("notes", true)         // true: this entry itself, `true` meanin
 ```
 
 The defaults drop version control data, `.env*`, logs, source maps, lock files, editor and tool configuration,
-TypeScript declarations, earlier `.mcpb` files and `node_modules/.bin` and `.cache`. Other `node_modules` files are
-kept, so install production dependencies only before packing. As in the reference tool, matching ignores ASCII
-case.
+TypeScript declarations, earlier `.mcpb` files and every `node_modules/.bin` and `.cache`. Other `node_modules` files
+are kept, so install production dependencies only before packing. As in the reference tool, matching ignores ASCII
+case. A leading UTF-8 byte order mark in `.mcpbignore` is skipped.
+
+The reference tool drops `.bin` and `.cache` only from the top-level `node_modules`. They are dropped at every depth
+here because npm fills nested `.bin` directories with symbolic links, which `pack` refuses.
 
 ## Icon
 
@@ -70,6 +73,12 @@ stored when that is not smaller.
 ## Limitations
 
 - Archive functions neither create nor verify [signatures](signatures.md).
+- Symbolic links outside the excluded paths are refused. This rules out trees built from links, such as `node_modules`
+  installed by pnpm or packages linked by `npm link` or workspaces. Install real files before packing (for pnpm,
+  `node-linker=hoisted`), or exclude the links if the server does not need them.
+- Ignore patterns are not fully compatible with git or the reference tool. POSIX classes such as `[[:alpha:]]` are
+  not supported: the brackets are read as an ordinary set of characters, so the rule silently matches something else.
+  `***` is read like `*`, within one path segment. Use `[a-z]`, `*` or `**` instead.
 - `clean` does not rewrite `manifest.json` or prune development dependencies from `node_modules`.
 - Neither `pack` nor `clean` checks that the entry point or other files the manifest names, apart from `icon`, are
   present.

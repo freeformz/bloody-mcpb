@@ -5,14 +5,14 @@ its MCP server on a given host. It does no I/O, logs nothing and runs nothing: t
 values are all passed in.
 
 ```blood
-let values: Map<str, mcpb.ConfigValue> = Map.new()
-values.insert("api_key", .Text(key))
 let context = mcpb.LaunchContext {
     platform: .Darwin,
     bundle_dir: "/path/to/unpacked/bundle",
     home: .Some("/Users/me"),
-    values,
 }
+// Start from the manifest's defaults, then apply what the user chose.
+context.values = mcpb.default_values(manifest_json, context)?
+context.values.insert("api_key", .Text(key))
 match mcpb.resolve_launch(manifest_json, context)? {
     .Ready(launch) => start(launch),           // launch.command, launch.args, launch.env
     .MissingConfig(names) => ask_for(names),   // required options still empty
@@ -25,6 +25,7 @@ match mcpb.resolve_launch(manifest_json, context)? {
 | Item | Meaning |
 |---|---|
 | `resolve_launch(manifest_json, context) -> Resolution fails { Error }` | Resolve the launch configuration. |
+| `default_values(manifest_json, context) -> Map<str, ConfigValue> fails { Error }` | Every default, expanded, keyed by option name in manifest order. `context.values` is ignored. |
 | `missing_required(manifest_json, values) -> Vec<str> fails { Error }` | Required options that are still empty, in manifest order. |
 | `Resolution` | `Ready(LaunchConfig)`, `MissingConfig(Vec<str>)` or `NoLaunchConfig`. |
 | `LaunchConfig` | `command: str`, `args: Vec<str>`, `env: Map<str, str>` (manifest order). |
@@ -48,10 +49,13 @@ has not been validated.
 - **Platform override:** the entry of `platform_overrides` for the platform replaces `command`, `args` and `env`
   one whole field at a time; nothing is merged. An empty override `command` keeps the base command.
 - **Required:** a required option is missing when the supplied value is absent, `""`, `[]` or a list containing
-  `""`. A `default` does not satisfy `required`, as in the reference implementation: a host that wants defaults
-  accepted should put them in `values`.
+  `""`. A `default` does not satisfy `required`, as in the reference implementation: a host that accepts defaults
+  should put them in `values`, taking them from `default_values`.
 - **Defaults:** used for options absent from `values`. They may use the built-in variables below, but not
   `${user_config.*}`.
+- **Pre-filling:** get defaults from `default_values`, not from the manifest text: `values` are inserted verbatim, so
+  a raw `${HOME}/Desktop` would reach the server unexpanded. A directory left unset in `context` still leaves its
+  placeholder, so set every directory the host knows.
 - **Variables:** `${__dirname}`, `${pathSeparator}`, `${/}`, `${HOME}`, `${DESKTOP}`, `${DOCUMENTS}`, `${DOWNLOADS}`
   and `${user_config.KEY}`, in `command`, every argument and every `env` value (not `env` names). Every key in
   `values` is available, declared or not.
@@ -79,4 +83,4 @@ v2.1.2. This library differs where noted:
 - Appending `.exe` to a binary server's command on Windows (the specification assigns this to applications).
 - Converting `/` in manifest paths to the platform's separator.
 - Storing sensitive values securely. `LaunchConfig` and `ConfigValue` deliberately have no `Show` implementation;
-  do not log `args` or `env`.
+  do not log `args`, `env` or the values from `default_values`.

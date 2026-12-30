@@ -28,6 +28,12 @@ priv fn config_ready(move resolution: Resolution) -> LaunchConfig fails { Error 
     }
 }
 
+/// The text of the scalar value called `name`, or "?" when there is none.
+priv fn config_text(values: Map<str, ConfigValue>, name: str) -> str {
+    let .Some(value) = values.get_view(name) else { return "?" }
+    config_value_text(value) ?? "?"
+}
+
 /// Arbitrary short text heavy in the characters that placeholders and JSON are made of.
 priv fn config_draw_text(mut t: std.Tape) -> str {
     let pieces = ["$", "{", "}", "$${", "HOME", "__dirname", "/", "a", " ", "\"", "\\", "é", "user_config.", "\n"]
@@ -82,6 +88,54 @@ test "config: required options are reported and defaults do not satisfy them" {
     let resolution = resolve_launch(manifest, config_context(.Linux, move values))?
     assert resolution is .MissingConfig(_)
     if resolution is .MissingConfig(missing) { assert missing == ["a", "b"] }
+}
+
+test "config: expanded defaults pre-fill a required list without satisfying it by themselves" {
+    let manifest = config_manifest(
+        r#""command": "c", "args": ["${user_config.dirs}"], "env": {"ROOT": "${user_config.root}"}"#,
+        r#"{"dirs": {"required": true, "default": ["${HOME}/Desktop", "${__dirname}${/}data"]},
+            "key": {"required": false}, "root": {"default": "${DOCUMENTS}"}, "n": {"default": 5},
+            "on": {"default": true}}"#,
+    )
+    let context = config_context(.Linux, Map.new())
+    let unfilled = resolve_launch(manifest, context)?
+    assert unfilled is .MissingConfig(_)
+
+    let values = default_values(manifest, context)?
+    assert values.keys_view().len() == 4 && !values.contains("key")
+    assert config_text(values, "n") == "5" && config_text(values, "on") == "true"
+    // `documents` is unset, so its placeholder stays.
+    assert config_text(values, "root") == "$${DOCUMENTS}"
+    let launch = config_ready(resolve_launch(manifest, config_context(.Linux, move values))?)?
+    assert launch.args == ["/home/u/Desktop", "/ext/data"]
+}
+
+test "config: default values ignore supplied values and reject bad manifests" {
+    let values: Map<str, ConfigValue> = Map.new()
+    values.insert("a", .Text("mine"))
+    let manifest = config_manifest(r#""command": "c""#, r#"{"a": {"default": "theirs"}}"#)
+    let defaults = default_values(manifest, config_context(.Darwin, move values))?
+    assert config_text(defaults, "a") == "theirs"
+    for bad in ["", "[]", r#"{"user_config": {"a": {"default": null}}}"#] {
+        let outcome = try { default_values(bad, config_context(.Darwin, Map.new()))? }
+        assert outcome.is_err()
+    }
+}
+
+test "config property: pre-filling defaults resolves like leaving them to resolution" {
+    verify.property(seed: 18, trials: 300) { mut t =>
+        let first = config_quote(config_draw_text(mut t))
+        let second = config_quote(config_draw_text(mut t))
+        let manifest = config_manifest(
+            r#""command": "c", "args": ["${user_config.a}", "<${user_config.b}>"]"#,
+            "{\"a\": {\"default\": [$first, $second]}, \"b\": {\"default\": $second}}",
+        )
+        let context = config_context(.Win32, Map.new())
+        let implicit = config_ready(resolve_launch(manifest, context)?)?
+        let values = default_values(manifest, context)?
+        let explicit = config_ready(resolve_launch(manifest, config_context(.Win32, move values))?)?
+        implicit.args == explicit.args
+    }
 }
 
 test "config: list values splice into args only as a whole argument" {

@@ -12,12 +12,13 @@ test "default exclusions match the reference tool and keep production dependenci
         ".DS_Store", "a/b/Thumbs.db", ".git/config", "sub/.gitignore", ".mcpbignore", "logs/debug.log",
         ".env", ".env.production", "node_modules/.bin/tsc", "node_modules/.cache/x", "dist/a.js.map",
         "package-lock.json", "yarn.lock", "old.mcpb", "types/a.d.ts", "tsconfig.json", ".pnp.cjs", "THUMBS.DB",
+        "a/node_modules/.bin/x", "node_modules/dep/node_modules/.bin/tsc", "node_modules/dep/node_modules/.cache/x",
     ] {
         assert ignore.excludes_file(path)
     }
     for path in [
-        "manifest.json", "server/index.js", "node_modules/dep/index.js", "package.json", "a/node_modules/.bin/x",
-        "env", "catalog", "git/readme",
+        "manifest.json", "server/index.js", "node_modules/dep/index.js", "package.json", "env", "catalog", "git/readme",
+        "node_modules/dep/node_modules/other/index.js", "a/.bin/x", "a/.cache/x",
     ] {
         assert !ignore.excludes_file(path)
     }
@@ -28,6 +29,12 @@ test "ignore files skip blanks and comments and trim lines" {
     assert ignore.excludes_file("x.tmp")
     assert ignore.excludes_file("#literal")
     assert !ignore.excludes_file("# comment")
+}
+
+test "a byte order mark does not disable the first rule" {
+    let ignore = rules("\u{FEFF}secret.txt\r\nother.txt")
+    assert ignore.excludes_file("secret.txt")
+    assert ignore.excludes_file("other.txt")
 }
 
 test "negation: the last match wins, but not below an excluded directory" {

@@ -87,9 +87,7 @@ pub enum Resolution {
 /// Fails when the manifest is not JSON, a field it reads has the wrong type, no command remains, or expansion would
 /// produce more than 1 MiB.
 pub fn resolve_launch(manifest_json: str, context: LaunchContext) -> Resolution fails { Error } {
-    let doc = try { std.json.Doc.parse(manifest_json)? } catch {
-        bad => fail Error { message: "manifest is not valid JSON at byte ${bad.offset()}" },
-    }
+    let doc = config_parse(manifest_json)?
     let root = doc.root()
     config_require_object(root, "manifest")?
     let .Some(server) = root.get("server") else { return .NoLaunchConfig }
@@ -118,15 +116,27 @@ pub fn resolve_launch(manifest_json: str, context: LaunchContext) -> Resolution 
     .Ready(config_expand_launch(variables, launch)?)
 }
 
+/// Every `user_config` default, keyed by option name in manifest order, with `${__dirname}`, the path separator and
+/// the system directories of `context` expanded; `context.values` is ignored. Use it to pre-fill a settings form:
+/// `resolve_launch` inserts `values` verbatim, so copying a raw manifest default there would keep its placeholders.
+///
+/// A placeholder for an unset directory, or any other unknown name, stays as written. Fails when the manifest is not
+/// JSON, its `user_config` is malformed, or expansion would produce more than 1 MiB.
+pub fn default_values(manifest_json: str, context: LaunchContext) -> Map<str, ConfigValue> fails { Error } {
+    let doc = config_parse(manifest_json)?
+    let root = doc.root()
+    config_require_object(root, "manifest")?
+    let options = config_read_options(root)?
+    config_expand_defaults(config_builtins(context), options, Map.new())?
+}
+
 /// The names of the required `user_config` options that `values` leaves empty, in manifest order. A value is empty
 /// when absent, "", an empty list, or a list containing "". As in the reference implementation, a `default` does
-/// not satisfy `required`.
+/// not satisfy `required`; a host that accepts defaults puts those from `default_values` into `values`.
 ///
 /// Fails when the manifest is not JSON or its `user_config` is malformed.
 pub fn missing_required(manifest_json: str, values: Map<str, ConfigValue>) -> Vec<str> fails { Error } {
-    let doc = try { std.json.Doc.parse(manifest_json)? } catch {
-        bad => fail Error { message: "manifest is not valid JSON at byte ${bad.offset()}" },
-    }
+    let doc = config_parse(manifest_json)?
     let root = doc.root()
     config_require_object(root, "manifest")?
     let options = config_read_options(root)?
