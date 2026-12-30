@@ -1,6 +1,7 @@
 Package {
     name: "mcpb"
     version: "0.1.0"
+    caps: [.Fs]
     deps: [
         Dep { name: "zip", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
