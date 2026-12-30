@@ -35,6 +35,13 @@ None of them needs a capability.
 - `verify_signature` returns the lowercase hex SHA-256 fingerprint of the signer certificate (DER). It fails
   for an unsigned bundle and for an invalid or unsupported signature.
 
+## Certificates
+
+X.509 version 3 certificates are parsed by `tls`. `tls` does not accept version 1, so for those only the
+public key (RSA, ECDSA P-256 or P-384) is read, with the DER reader of `tls`. LibreSSL's `openssl req -x509`
+makes version 1 certificates, so `mcpb sign --self-signed` on macOS does too. Both versions work for signing
+and verification. Version 2 certificates are rejected.
+
 ## Signing
 
 `cert_pem` holds the signer certificate first, then any intermediates (8 certificates at most), all of which
@@ -79,6 +86,7 @@ tool ignores them instead.
 | Direction | Result |
 |---|---|
 | Sign with `mcpb sign` 2.1.2 (RSA), verify here | Verifies |
+| Sign with `mcpb sign --self-signed` 2.1.2 (LibreSSL, version 1 certificate), verify here | Verifies |
 | Sign with `openssl cms -sign -binary -outform DER`, verify here | Verifies (RSA, RSA-PSS, ECDSA) |
 | Sign here, verify with `openssl cms -verify -binary` | Verifies (RSA-PSS, ECDSA) |
 | Sign here, `mcpb unsign` 2.1.2 | Restores the original bundle |

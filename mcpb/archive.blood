@@ -46,12 +46,13 @@ priv struct Bundle {
 ///
 /// Files matched by [[Ignore.defaults]] or by `directory/.mcpbignore` are left out. Only file entries are
 /// written, sorted by path, with their Unix permission bits; the same tree always gives the same bytes.
-/// Symbolic links, special files and names that cannot be unpacked are refused unless excluded.
+/// Symbolic links, special files and names that cannot be unpacked on every platform are refused unless
+/// excluded. A local `icon` in the manifest must be a PNG file that ends up in the bundle.
 pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let root = stat_following(directory)?
     if root.kind != std.sys.FileKind.Dir { fail Error { message: "not a directory: $directory" } }
     let ignore = Ignore.defaults()
-    let ignore_file = std.path.join(directory, IGNORE_PATH)
+    let ignore_file = host_path(directory, IGNORE_PATH)
     if path_exists(ignore_file)? {
         ignore.add(utf8(read_file(ignore_file, MAX_METADATA_BYTES)?, IGNORE_PATH)?)
     }
@@ -59,15 +60,23 @@ pub fn pack(directory: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     if !files.contains(MANIFEST_PATH.clone()) {
         fail Error { message: "no manifest.json to pack in $directory (is it missing or ignored?)" }
     }
-    let _ = parse_manifest(utf8(read_file(std.path.join(directory, MANIFEST_PATH), MAX_METADATA_BYTES)?, MANIFEST_PATH)?)?
+    // Read once, so that the bytes validated are the bytes packed.
+    let manifest_bytes = read_file(host_path(directory, MANIFEST_PATH), MAX_METADATA_BYTES)?
+    let manifest = parse_manifest(utf8(manifest_bytes.clone(), MANIFEST_PATH)?)?
+    let icon = icon_path(manifest.icon)?
+    if !icon.is_empty() && !files.contains(icon.clone()) {
+        fail Error { message: "icon file is not in the bundle (is it missing or ignored?): $icon" }
+    }
     let archive = zip.Archive.new()
     let total: u64 = 0
     for path in files {
-        let full = std.path.join(directory, path)
+        let full = host_path(directory, path)
         let permissions = stat_entry(full)?.mode.to_u32() & PERMISSIONS
-        let bytes = read_file(full, MAX_FILE_BYTES)?
+        let others: Vec<u8> = if path == MANIFEST_PATH { [] } else { read_file(full, MAX_FILE_BYTES)? }
+        let bytes = if path == MANIFEST_PATH { manifest_bytes.view_of() } else { others.view_of() }
+        if path == icon { check_png(bytes, path)? }
         total = add_to_total(total, bytes.len())?
-        add_file(mut archive, path, bytes.view_of(), if permissions == 0 { DEFAULT_PERMISSIONS } else { permissions })?
+        add_file(mut archive, path, bytes, if permissions == 0 { DEFAULT_PERMISSIONS } else { permissions })?
     }
     finish(archive)?
 }
@@ -83,19 +92,19 @@ pub fn unpack(data: [u8], directory: str) needs { std.sys.Fs } fails { Error } {
     create_new_directory(directory)?
     errdefer remove_quietly(directory)
     for member in bundle.members {
-        let path = std.path.join(directory, member.path)
+        let path = host_path(directory, member.path)
         if member.is_dir {
             make_directories(path)?
         } else {
-            if parent_of(member.path) is .Some(parent) { make_directories(std.path.join(directory, parent))? }
+            if parent_of(member.path) is .Some(parent) { make_directories(host_path(directory, parent))? }
             let bytes = decode(bundle, member)?
             write_new_file(path, bytes.view_of(), member.permissions | OWNER_READ_WRITE)?
         }
     }
 }
 
-/// Repack an unsigned bundle in the form [[pack]] writes: validate its manifest, drop directory entries and
-/// every file excluded by [[Ignore.defaults]] or the bundle's own `.mcpbignore`, sort and recompress.
+/// Repack an unsigned bundle in the form [[pack]] writes: validate its manifest and icon, drop directory entries
+/// and every file excluded by [[Ignore.defaults]] or the bundle's own `.mcpbignore`, sort and recompress.
 ///
 /// Unlike the reference tool it neither rewrites `manifest.json` nor prunes development dependencies.
 pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
@@ -112,11 +121,15 @@ pub fn clean(data: [u8]) -> Vec<u8> fails { Error } {
     if !kept.contains(MANIFEST_PATH.clone()) {
         fail Error { message: "the bundle has no manifest.json to keep" }
     }
-    let _ = read_manifest(bundle)?
+    let icon = icon_path(read_manifest(bundle)?.icon)?
+    if !icon.is_empty() && !kept.contains(icon.clone()) {
+        fail Error { message: "icon file is not among the files kept in the bundle: $icon" }
+    }
     let archive = zip.Archive.new()
     for path in kept {
         let .Some(i) = bundle.archive.find(path) else { fail Error { message: "lost bundle entry: $path" } }
         let bytes = decode(bundle, bundle.members[i])?
+        if path == icon { check_png(bytes.view_of(), path)? }
         add_file(mut archive, path, bytes.view_of(), bundle.members[i].permissions)?
     }
     finish(archive)?
@@ -139,7 +152,7 @@ priv fn reader_options() -> zip.Options {
 }
 
 priv fn read_bundle(data: [u8]) -> Bundle fails { Error } {
-    if ends_with_bytes(data, SIGNATURE_FOOTER) {
+    if unsigned_size(data)? != data.len {
         fail Error { message: "the bundle is signed: remove the signature block first" }
     }
     let archive = try { zip.Archive.from_bytes_with(data, reader_options())? } catch {
@@ -195,7 +208,7 @@ priv fn sorted_holds(sorted: Vec<str>, path: str) -> bool {
     }
 }
 
-// Accept only relative, normalized paths that mean the same thing to every extractor.
+// Accept only relative, normalized paths that name the same file on every platform, Windows included.
 priv fn check_path(path: str) fails { Error } {
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         fail Error { message: "empty or overlong path in bundle" }
@@ -205,16 +218,83 @@ priv fn check_path(path: str) fails { Error } {
         if b < 0x20 || b == 0x7f || b == '\\' {
             fail Error { message: "control character or backslash in bundle path" }
         }
-    }
-    if path.len() >= 2 && path.byte(1) == ':' {
-        fail Error { message: "drive letter in bundle path: $path" }
+        // Reject drive letters, alternate data streams and other characters Windows cannot store in a file name.
+        if b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            fail Error { message: "invalid Windows filename character in bundle path: $path" }
+        }
     }
     // A leading, trailing or doubled "/" shows up as an empty segment.
     for segment in path.split("/") {
         if segment.is_empty() || segment == "." || segment == ".." || segment.len() > MAX_NAME_BYTES {
             fail Error { message: "unsafe bundle path: $path" }
         }
+        // Windows silently strips these, so the file created would have another name.
+        if segment.ends_with(".") || segment.ends_with(" ") {
+            fail Error { message: "name ends in a dot or space in bundle path: $path" }
+        }
+        if is_device_name(segment) { fail Error { message: "reserved Windows device name in bundle path: $path" } }
     }
+}
+
+// Windows treats these as devices in every directory, in any case and with any extension.
+priv fn is_device_name(segment: str) -> bool {
+    let stem = std.text.trim_end(segment.split(".")[0])
+    let upper = ""
+    for c in stem.chars() {
+        upper.push_scalar(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    match upper {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => {
+            if !upper.starts_with("COM") && !upper.starts_with("LPT") { return false }
+            match upper[3..upper.len()] {
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+// The bundle path a manifest's `icon` names, or "" when there is no local file to check.
+priv fn icon_path(icon: str) -> str fails { Error } {
+    if icon.is_empty() || icon.starts_with("http://") || icon.starts_with("https://") { return "" }
+    if icon.contains(r"${__dirname}") {
+        fail Error { message: r"icon must be a plain relative path, without ${__dirname}" }
+    }
+    if icon.starts_with("/") || icon.starts_with("\\") || (icon.len() >= 2 && icon.byte(1) == ':') {
+        fail Error { message: "icon must be a path relative to the bundle root: $icon" }
+    }
+    let parts: Vec<str> = []
+    for segment in icon.split("/") {
+        if segment == ".." {
+            if parts.is_empty() { fail Error { message: "icon is outside the bundle: $icon" } }
+            let _ = parts.pop() ?? ""
+        } else if !segment.is_empty() && segment != "." {
+            parts.push(segment.clone())
+        }
+    }
+    if parts.is_empty() { fail Error { message: "icon does not name a file: $icon" } }
+    std.text.join(parts, "/")
+}
+
+priv fn check_png(bytes: [u8], path: str) fails { Error } {
+    let signature: [u8; 8] = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
+    let png = bytes.len() >= signature.len()
+    if png {
+        for i in 0..signature.len() {
+            if bytes[i] != signature[i] { png = false }
+        }
+    }
+    if !png { fail Error { message: "icon is not a PNG file: $path" } }
+}
+
+// The filesystem path of the bundle path `relative` under `root`, with the host's separators.
+priv fn host_path(root: str, relative: str) -> str {
+    let full = "$root"
+    for segment in relative.split("/") {
+        full = std.path.join_in(std.path.host_flavor(), full, segment)
+    }
+    full
 }
 
 priv fn decode(bundle: Bundle, member: Member) -> Vec<u8> fails { Error } {
@@ -239,15 +319,6 @@ priv fn utf8(move bytes: Vec<u8>, name: str) -> str fails { Error } {
     try { std.text.from_utf8(bytes)? } catch {
         std.Malformed { .. } => fail Error { message: "$name is not valid UTF-8" },
     }
-}
-
-priv fn ends_with_bytes(data: [u8], suffix: str) -> bool {
-    if data.len() < suffix.len() { return false }
-    let start = data.len() - suffix.len()
-    for i in 0..suffix.len() {
-        if data[start + i] != suffix.byte(i) { return false }
-    }
-    true
 }
 
 priv fn add_to_total(total: u64, size: u64) -> u64 fails { Error } {
@@ -285,14 +356,14 @@ priv fn collect_files(root: str, ignore: Ignore) -> Vec<str> needs { std.sys.Fs 
     let pending: Vec<str> = [""]
     while !pending.is_empty() {
         let dir = try { pending.pop()? } catch { NotFound {} => break }
-        let full = if dir.is_empty() { "$root" } else { std.path.join(root, dir) }
+        let full = if dir.is_empty() { "$root" } else { host_path(root, dir) }
         let listing = try { std.sys.Fs.list_lossless(full)? } catch {
             std.sys.IoError { kind, path } => fail io_failure(kind, path),
         }
         if !listing.invalid.is_empty() { fail Error { message: "file name is not valid UTF-8 in $full" } }
         for item in listing.entries {
             let path = if dir.is_empty() { item.name.clone() } else { "$dir/${item.name}" }
-            let stat = stat_entry(std.path.join(root, path))?
+            let stat = stat_entry(host_path(root, path))?
             if ignore.excludes(path, stat.kind == std.sys.FileKind.Dir) { continue }
             match stat.kind {
                 .Dir => {
@@ -360,7 +431,7 @@ priv fn read_file(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails {
 }
 
 priv fn create_new_directory(directory: str) needs { std.sys.Fs } fails { Error } {
-    let parent = std.path.parent(directory) ?? ""
+    let parent = std.path.parent_in(std.path.host_flavor(), directory) ?? ""
     if !parent.is_empty() { make_directories(parent)? }
     try { std.sys.Fs.create_dir(directory)? } catch {
         std.sys.IoError { kind, path } => fail io_failure(kind, path),

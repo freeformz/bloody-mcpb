@@ -46,6 +46,18 @@ test "OpenSSL signatures verify: RSA PKCS#1 v1.5, RSA-PSS SHA-512, ECDSA P-256 a
     assert verdict(framed(FIXTURE_OPENSSL_P384).view_of()) == FIXTURE_P384_FINGERPRINT
 }
 
+test "version 1 certificates verify and sign: the reference tool's self-signed RSA and ECDSA" {
+    let content = fixture(FIXTURE_CONTENT)
+    assert verdict(fixture(FIXTURE_UPSTREAM_V1).view_of()) == FIXTURE_V1_RSA_FINGERPRINT
+    assert verdict(framed(FIXTURE_OPENSSL_V1_EC).view_of()) == FIXTURE_V1_EC_FINGERPRINT
+    let rsa = sign(content.view_of(), FIXTURE_V1_RSA_CERT, FIXTURE_V1_RSA_KEY)?
+    assert verdict(rsa.view_of()) == FIXTURE_V1_RSA_FINGERPRINT
+    let ec = sign(content.view_of(), FIXTURE_V1_EC_CERT, FIXTURE_P256_KEY)?
+    assert verdict(ec.view_of()) == FIXTURE_V1_EC_FINGERPRINT
+    let mismatch = refusal(content.view_of(), FIXTURE_V1_EC_CERT, FIXTURE_LEAF_KEY)
+    assert mismatch == "private key does not match the signer certificate"
+}
+
 test "signing round trips with RSA, P-256 and P-384 keys and is deterministic" {
     let content = fixture(FIXTURE_CONTENT)
     let rsa = sign(content.view_of(), FIXTURE_RSA_CERT, FIXTURE_RSA_KEY)?
@@ -178,5 +190,22 @@ test "any content signed with a P-256 key verifies" {
             verify_signature(signed.view_of())? == FIXTURE_P256_FINGERPRINT
                 && unsigned_size(signed.view_of())? == content.len()
         } catch { Error { .. } => false }
+    }
+}
+
+test "damaged certificates are read or refused without trapping" {
+    let chain = FIXTURE_V1_RSA_CERT.clone()
+    chain.push(FIXTURE_V1_EC_CERT)
+    chain.push(FIXTURE_P256_CERT)
+    let certificates = tls.cfg_chain_pem(chain)?
+    verify.property(seed: 17, trials: 600) { mut t =>
+        let der: Vec<u8> = certificates[t.pick(3)].clone()
+        let at = t.pick(der.len())
+        der[at] ^= t.uint_span(1, 255).to_u8()
+        let length = if t.bool() { der.len() } else { t.pick(der.len()) }
+        try {
+            let _ = cms_public_key(der.view_of()[0..length])?
+            true
+        } catch { Error { .. } => true }
     }
 }

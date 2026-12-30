@@ -1,7 +1,7 @@
 /// Detached CMS (RFC 5652) `SignedData`, the subset MCPB signatures use: DER encoding of one signer
-/// and strict parsing of it. X.509 certificates, private keys and every signature operation come
-/// from Blood's first-party `tls` package. Early pre-alpha, unaudited cryptography: not for
-/// production.
+/// and strict parsing of it. X.509 version 3 certificates, private keys and every signature operation
+/// come from Blood's first-party `tls` package; version 1 public keys are read with its DER reader.
+/// Early pre-alpha, unaudited cryptography: not for production.
 namespace mcpb
 
 // OBJECT IDENTIFIER contents.
@@ -13,6 +13,9 @@ priv const CMS_OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 
 priv const CMS_OID_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
 priv const CMS_OID_SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
 priv const CMS_OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+priv const CMS_OID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const CMS_OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const CMS_OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
 priv const CMS_OID_MGF1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
 priv const CMS_OID_RSA_PSS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
 priv const CMS_OID_RSA_SHA256: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
@@ -24,6 +27,7 @@ priv const CMS_OID_ECDSA_SHA512: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 
 
 // DER identifier octets.
 priv const CMS_INTEGER: u8 = 0x02
+priv const CMS_BIT_STRING: u8 = 0x03
 priv const CMS_OCTET_STRING: u8 = 0x04
 priv const CMS_NULL: u8 = 0x05
 priv const CMS_OID: u8 = 0x06
@@ -150,6 +154,75 @@ priv fn cms_cert_id(der: [u8]) -> CmsCertId fails { tls.BadDer } {
     CmsCertId { issuer: issuer.whole, serial }
 }
 
+/// Reads the public key of a certificate, as spans into `der`, without judging its chain, validity
+/// period or usage. A version 3 certificate goes through `tls.Cert`. `tls` refuses version 1, which
+/// LibreSSL's `openssl req -x509` makes (and so `mcpb sign --self-signed` on macOS), so that one is
+/// read here: it ends at `subjectPublicKeyInfo` and has no extensions.
+priv fn cms_public_key(der: [u8]) -> tls.PublicKey fails { Error } {
+    try {
+        if der.len > 0xffffffff { fail cms_fail("invalid certificate") }
+        let top = tls.DerReader.new(der)
+        let whole = top.expect(der, CMS_SEQUENCE)?
+        top.finish()?
+        let outer = top.enter(whole)?
+        let tbs_item = outer.expect(der, CMS_SEQUENCE)?
+        let _ = outer.expect(der, CMS_SEQUENCE)?
+        let _ = tls.der_bits(der, outer.expect(der, CMS_BIT_STRING)?)?
+        outer.finish()?
+        let tbs = outer.enter(tbs_item)?
+        if tbs.peek(der) is .Some(CMS_CONTEXT_0) {
+            let cert = try { tls.Cert.parse_anchor(der)? } catch {
+                tls.CertRejected { fault, .. } => fail cms_fail("signer certificate rejected: $fault")
+            }
+            return cert.key
+        }
+        cms_v1_public_key(mut tbs, der)?
+    } catch {
+        tls.BadDer { .. } => fail cms_fail("invalid certificate")
+        Error { message } => fail Error { message }
+    }
+}
+
+/// The key of a version 1 `TBSCertificate`: serial, signature algorithm, issuer, validity, subject
+/// and `subjectPublicKeyInfo`, then nothing.
+priv fn cms_v1_public_key(mut tbs: tls.DerReader, der: [u8]) -> tls.PublicKey fails { Error, tls.BadDer } {
+    let _ = tls.der_int(der, tbs.expect(der, CMS_INTEGER)?)?
+    for _ in 0..4 { let _ = tbs.expect(der, CMS_SEQUENCE)? } // signature, issuer, validity, subject
+    let info = tbs.expect(der, CMS_SEQUENCE)?
+    tbs.finish()?
+
+    let fields = tbs.enter(info)?
+    let algorithm = cms_read_algorithm(mut fields, der)?
+    let bits = tls.der_bits(der, fields.expect(der, CMS_BIT_STRING)?)?
+    fields.finish()?
+    if bits.unused != 0 { fail cms_fail("invalid certificate public key") }
+    let oid: [u8] = cms_span(der, algorithm.oid)
+
+    if std.bytes.eq(oid, CMS_OID_RSA) && cms_no_params(der, algorithm.params) {
+        let wrapper = fields.over(bits.bytes)?
+        let key = wrapper.expect(der, CMS_SEQUENCE)?
+        wrapper.finish()?
+        let numbers = wrapper.enter(key)?
+        let n = tls.der_uint(der, numbers.expect(der, CMS_INTEGER)?)?
+        let e = tls.der_uint(der, numbers.expect(der, CMS_INTEGER)?)?
+        numbers.finish()?
+        return tls.PublicKey.Rsa { n, e, form: tls.RsaForm.Rsae }
+    }
+    if std.bytes.eq(oid, CMS_OID_EC_PUBLIC_KEY) {
+        let .Some(params) = algorithm.params else { fail cms_fail("unsupported certificate public key") }
+        if params.tag != CMS_OID { fail cms_fail("unsupported certificate public key") }
+        let curve: [u8] = cms_span(der, params.body)
+        let point: [u8] = cms_span(der, bits.bytes)
+        if std.bytes.eq(curve, CMS_OID_P256) && tls.ec_point_valid(tls.Curve.P256, point) {
+            return tls.PublicKey.P256 { point: bits.bytes }
+        }
+        if std.bytes.eq(curve, CMS_OID_P384) && tls.ec_point_valid(tls.Curve.P384, point) {
+            return tls.PublicKey.P384 { point: bits.bytes }
+        }
+    }
+    fail cms_fail("unsupported certificate public key")
+}
+
 /// Encodes a detached `SignedData` over `content`, signed by the first certificate of `chain`.
 /// Certificates keep their order, signer first. Signatures are deterministic.
 priv fn cms_sign(content: [u8], cert_pem: str, key_pem: str) -> Vec<u8> fails { Error } {
@@ -158,13 +231,11 @@ priv fn cms_sign(content: [u8], cert_pem: str, key_pem: str) -> Vec<u8> fails { 
     }
     let leaf: [u8] = chain[0].view_of()
     let id = try { cms_cert_id(leaf)? } catch { tls.BadDer { .. } => fail cms_fail("invalid signer certificate") }
-    let cert = try { tls.Cert.parse_anchor(leaf)? } catch {
-        tls.CertRejected { fault, .. } => fail cms_fail("signer certificate rejected: $fault")
-    }
+    let public_key = cms_public_key(leaf)?
     let key = try { tls.ServerKey.from_pem(key_pem)? } catch {
         err => fail cms_fail("invalid private key PEM: $err")
     }
-    if !key.matches(cert.key, leaf) {
+    if !key.matches(public_key, leaf) {
         key.wipe()
         fail cms_fail("private key does not match the signer certificate")
     }
@@ -437,16 +508,14 @@ priv fn cms_verify_signed(der: [u8], content: [u8]) -> str fails { Error, tls.Ba
     }
 
     let signer_cert: [u8] = cms_span(der, cms_find_signer(der, certificates, issuer.whole, serial)?)
-    let cert = try { tls.Cert.parse_anchor(signer_cert)? } catch {
-        tls.CertRejected { fault, .. } => fail cms_fail("signer certificate rejected: $fault")
-    }
+    let public_key = cms_public_key(signer_cert)?
     // The signature covers the attributes' DER under the SET tag, not the implicit [0] (§5.4).
     let signed = std.bytes.Bytes.with_capacity(attributes.whole.len.to_u64())
     signed.push_byte(CMS_SET)
     signed.push_bytes(cms_span(der, attributes.whole)[1..attributes.whole.len.to_u64()])
     try {
         let value: [u8] = cms_span(der, signature.body)
-        tls.verify_signature(signature_algorithm, cert.key, signer_cert, signed.view_of(), value)?
+        tls.verify_signature(signature_algorithm, public_key, signer_cert, signed.view_of(), value)?
     } catch {
         tls.BadSignature { .. } => fail cms_fail("signature verification failed")
     }

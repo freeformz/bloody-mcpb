@@ -55,7 +55,7 @@ stored when that is not smaller.
 ## Safety
 
 - Entry paths must be relative and normalized: no `..`, `.`, empty segments, backslashes or control characters.
-- So that a bundle extracts the same way on Windows, paths with a colon, names ending in a dot or space, and
+- So that a bundle extracts the same way on Windows, paths containing `:<>"|?*` characters, names ending in a dot or space, and
   reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`, `LPT0`-`LPT9` and the
   superscript `¹²³` forms, in any case and with any extension) are refused on every platform, by `pack` too.
   Entry names always use `/`; filesystem paths use the host's separators.
@@ -69,13 +69,11 @@ stored when that is not smaller.
 
 ## Limitations
 
-- Signatures are neither created nor verified.
+- Archive functions neither create nor verify [signatures](signatures.md).
 - `clean` does not rewrite `manifest.json` or prune development dependencies from `node_modules`.
 - Neither `pack` nor `clean` checks that the entry point or other files the manifest names, apart from `icon`, are
   present.
 - Empty directories are not packed, though `unpack` creates directory entries made by other tools.
-- The characters `<>"|?*`, which Windows also forbids in names, are not rejected: extracting such a name there
-  fails.
 - Windows behaviour has not been tested on Windows.
 - Permission bits are not available from in-memory filesystem layers, where files get `0644`.
 - Another process changing the source or destination tree during `pack` or `unpack` is not defended against.

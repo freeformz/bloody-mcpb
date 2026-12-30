@@ -126,6 +126,9 @@ test "unpack refuses unsafe or conflicting entry names and writes nothing" {
     provide { std.sys.MemFs } {
         for path in [
             "../evil", "a/../../evil", "/etc/passwd", "a//b", "./a", "a/.", "a\\b", "C:/x", "bad\nname", "a/../b",
+            "a<b", "a>b", "a?b", "a*b", "a|b", "a\"b",
+            "a:b", "lib/x:stream", "trailing.", "trailing ", "dir./f", "dir /f", "CON", "con.txt", "lib/Nul.tar.gz",
+            "aux .js", "PRN/x", "COM0", "com7.log", "lpt9", "COM¹", "LPT³.txt", "CONIN$", "conout$",
         ] {
             assert refuses_unpack(bundle_of([path.clone()])?.view_of())?
         }
@@ -133,6 +136,101 @@ test "unpack refuses unsafe or conflicting entry names and writes nothing" {
         assert refuses_unpack(bundle_of(["a/b", "a"])?.view_of())?
         assert refuses_unpack(bundle_of(["a", "a/"])?.view_of())?
     }
+}
+
+test "names that only resemble Windows devices are accepted" {
+    for path in [
+        "console.js", "com", "com10", "lpt.txt", "nullable", "aux-files/a", "x.con", ".aux", " con", "a b", "lib/.keep",
+        "COM⁴",
+    ] {
+        check_path(path)?
+    }
+}
+
+test "pack refuses names that Windows cannot hold unless they are excluded" {
+    provide { std.sys.MemFs } {
+        for name in ["aux.js", "lib/a:b", "lib/dot.", "lib/space ", "nul/a"] {
+            put_extension("/src")?
+            put_file("/src/$name", "x")?
+            assert refuses_pack("/src", "bundle path")
+            std.sys.Fs.remove_tree("/src")?
+        }
+        put_extension("/src")?
+        put_file("/src/nul/a", "x")?
+        put_file("/src/.mcpbignore", "notes/\nnul/\n")?
+        assert entry_names(pack("/src")?.view_of())?.len() == 3
+    }
+}
+
+priv fn manifest_with_icon(icon: str) -> str {
+    TEST_MANIFEST.replace("\"manifest_version\"", "\"icon\": \"$icon\", \"manifest_version\"")
+}
+
+priv fn png() -> Vec<u8> {
+    let bytes: Vec<u8> = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 1, 2]
+    bytes
+}
+
+// A bundle holding a manifest that names `icon`, and `body` stored at "assets/icon.png".
+priv fn icon_bundle(icon: str, body: [u8]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("manifest.json", std.bytes.of_str(manifest_with_icon(icon)).view_of(), .Deflated)?
+    archive.put("assets/icon.png", body, .Stored)?
+    archive.to_bytes()
+}
+
+priv fn refuses_clean(data: [u8], reason: str) -> bool {
+    try {
+        let _ = clean(data)?
+        false
+    } catch {
+        Error { message } => message.contains(reason),
+    }
+}
+
+test "pack and clean require a named local icon to be a PNG in the bundle" {
+    provide { std.sys.MemFs } {
+        put_extension("/src")?
+        std.sys.Fs.make_dir_all("/src/assets")?
+        std.sys.Fs.write("/src/assets/icon.png", png())?
+        for icon in [
+            "assets/icon.png", "./assets/icon.png", "server/../assets//icon.png", "https://example.com/i.png",
+            "http://example.com/i.png",
+        ] {
+            put_file("/src/manifest.json", manifest_with_icon(icon))?
+            let data = pack("/src")?
+            assert clean(data.view_of())? == data
+        }
+        for (icon, reason) in [
+            ("missing.png", "not in the bundle"),
+            ("assets", "not in the bundle"),
+            ("/src/assets/icon.png", "relative to the bundle root"),
+            ("C:/icon.png", "relative to the bundle root"),
+            (r"${__dirname}/assets/icon.png", "__dirname"),
+            ("../src/assets/icon.png", "outside the bundle"),
+            (".", "does not name a file"),
+            ("server/index.js", "not a PNG"),
+        ] {
+            put_file("/src/manifest.json", manifest_with_icon(icon))?
+            assert refuses_pack("/src", reason)
+        }
+        put_file("/src/manifest.json", manifest_with_icon("assets/icon.png"))?
+        put_file("/src/.mcpbignore", "assets/\n")?
+        assert refuses_pack("/src", "not in the bundle")
+        std.sys.Fs.remove_tree("/src/.mcpbignore")?
+        std.sys.Fs.write("/src/assets/icon.png", std.bytes.of_str("GIF89a, not a PNG"))?
+        assert refuses_pack("/src", "not a PNG")
+    }
+}
+
+test "clean checks the icon of an existing bundle" {
+    let good = icon_bundle("assets/icon.png", png().view_of())?
+    assert clean(good.view_of())?.len() > 0
+    assert refuses_clean(icon_bundle("assets/icon.png", std.bytes.of_str("nope").view_of())?.view_of(), "not a PNG")
+    assert refuses_clean(icon_bundle("other.png", png().view_of())?.view_of(), "not among the files kept")
+    let archive = zip.Archive.from_bytes(good.view_of())?
+    archive.put(".mcpbignore", std.bytes.of_str("*.png\n").view_of(), .Stored)?
+    assert refuses_clean(archive.to_bytes().view_of(), "not among the files kept")
 }
 
 test "unpack refuses link entries, signed bundles and damaged data" {
@@ -307,6 +405,28 @@ test "property: hostile entry names stay inside the destination" {
             } catch {
                 std.sys.IoError { .. } => ok = false,
             }
+        }
+        ok
+    }
+}
+
+test "property: cleaning is idempotent and keeps no excluded file" {
+    verify.property(seed: 24, trials: 100) { mut t =>
+        let names: Vec<str> = [
+            "a", "b/c", "b/", "x.log", "b/.env", ".git/HEAD", "node_modules/.bin/x", "node_modules/y/z", ".mcpbignore",
+        ]
+        let chosen: Vec<str> = [name.clone() for name in names if t.pick(2) == 0]
+        let ok = true
+        try {
+            let data = bundle_of(chosen) ?? []
+            let once = clean(data.view_of())?
+            let ignore = Ignore.defaults()
+            for name in entry_names(once.view_of()) ?? ["unreadable.log"] {
+                if ignore.excludes_file(name) || name.ends_with("/") { ok = false }
+            }
+            if clean(once.view_of())? != once { ok = false }
+        } catch {
+            Error { .. } => ok = false,
         }
         ok
     }
