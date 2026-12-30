@@ -65,7 +65,7 @@ jobs:
       - name: Check, lint and test
         run: sh scripts/ci/gate.sh
       - name: Build
-        run: blood build -o bmcpb
+        run: blood build --frozen -o bmcpb
       - name: Exercise the built CLI
         run: sh tests/interop.sh
       - name: Package and smoke test
@@ -82,8 +82,8 @@ jobs:
       - name: Emit Windows LLVM IR
         if: matrix.platform == 'linux-x86_64'
         run: |
-          blood build --emit ir --target x86_64-pc-windows-msvc -o ir/windows-x86_64
-          blood build --emit ir --target aarch64-pc-windows-msvc -o ir/windows-arm64
+          blood build --frozen --emit ir --target x86_64-pc-windows-msvc -o ir/windows-x86_64
+          blood build --frozen --emit ir --target aarch64-pc-windows-msvc -o ir/windows-arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.platform == 'linux-x86_64'
         with:
@@ -112,7 +112,7 @@ jobs:
       - name: Check, lint and test
         run: sh scripts/ci/gate.sh
       - name: Build
-        run: blood build -o bmcpb
+        run: blood build --frozen -o bmcpb
       - name: Exercise the built CLI
         run: sh tests/interop.sh
       - name: Package and smoke test
