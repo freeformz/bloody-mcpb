@@ -1,5 +1,5 @@
 #!/bin/sh
-# Smoke test a built executable: --help prints something, --version names VERSION, and both exit 0.
+# Run the packaged executable on the target OS, including a filesystem and ZIP round trip.
 #
 #   scripts/ci/smoke.sh BINARY VERSION
 set -eu
@@ -12,7 +12,22 @@ help=$("$bin" --help 2>&1) || { echo "smoke: $bin --help failed: $help" >&2; exi
 
 out=$("$bin" --version 2>&1) || { echo "smoke: $bin --version failed: $out" >&2; exit 1; }
 printf '%s\n' "$out"
-case "$out" in
-    *"$version"*) ;;
-    *) echo "smoke: $bin --version does not mention $version" >&2; exit 1 ;;
-esac
+if [ "$(printf '%s' "$out" | tr -d '\r')" != "bmcpb $version" ]; then
+    echo "smoke: $bin --version did not match bmcpb $version" >&2
+    exit 1
+fi
+
+bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+(
+    cd "$tmp"
+    "$bin" init example --name example --author Tester
+    mkdir -p example/server
+    printf '%s\n' 'console.log("example")' >example/server/index.js
+    "$bin" pack example example.mcpb
+    "$bin" validate example.mcpb
+    "$bin" unpack example.mcpb extracted
+    cmp example/manifest.json extracted/manifest.json
+    cmp example/server/index.js extracted/server/index.js
+)

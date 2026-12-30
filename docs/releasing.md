@@ -1,0 +1,116 @@
+# Releasing
+
+Pushing a `v*` tag builds `bmcpb` on every supported platform and publishes a GitHub Release.
+
+| Workflow | Runs on | What it does |
+|---|---|---|
+| [`build.yml`](../.github/workflows/build.yml) | called by the other two | Gates, builds, tests and packages every platform |
+| [`ci.yml`](../.github/workflows/ci.yml) | pull requests, pushes to `main` | `build.yml` |
+| [`release.yml`](../.github/workflows/release.yml) | `v*` tags, manual dispatch | `build.yml`, collects the assets, writes `SHA256SUMS`, publishes on a tag |
+
+The gate is `blood pkg fetch`, `check`, `lint` and `test` ([`scripts/ci/gate.sh`](../scripts/ci/gate.sh)). Linux and
+macOS also run the CLI tests in `tests/interop.sh`. Every platform must pass before anything is published.
+
+## Cut a release
+
+1. Set the new version in `package.blood`, `mcpb/package.blood`, the `version:` string in `cli.blood` and the matching
+   expectation in `cli_tests.blood`.
+2. Merge to `main` and wait for `ci` to pass.
+3. Optionally do a dry run (below).
+4. Tag the commit and push the tag:
+
+   ```sh
+   git tag v1.2.3
+   git push origin v1.2.3
+   ```
+
+The tag must be `v` followed by the version in the root `package.blood`, and `bmcpb --version` must contain that
+version. Otherwise the run fails before publishing. A version with a pre-release part, such as `1.2.3-rc.1`, is
+published as a GitHub pre-release. Build metadata (`+...`) is not accepted.
+
+If a run fails before the `publish` job, nothing has been published. If `publish` itself fails, delete any draft release
+it left before running it again.
+
+## Dry run
+
+A manual run does everything except publish:
+
+```sh
+gh workflow run release.yml --ref main
+gh run watch
+gh run download <run-id> --name release-assets
+```
+
+The `publish` job runs only for a pushed tag, so a manual run never publishes, even when dispatched on a tag.
+
+## Assets
+
+For each platform, `bmcpb-VERSION-PLATFORM` (`.exe` on Windows) is the executable itself, and
+`bmcpb-VERSION-PLATFORM.tar.gz` holds the executable, docs and license notices. `SHA256SUMS` covers all of them.
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing       # Linux
+shasum -a 256 -c SHA256SUMS --ignore-missing   # macOS
+```
+
+The executables are not code signed or notarized. After downloading a raw executable on Linux or macOS, `chmod +x` it.
+macOS Gatekeeper and Windows SmartScreen may warn about unsigned downloads.
+
+## Platforms
+
+| Platform | Built on | Needs | Notes |
+|---|---|---|---|
+| `macos-arm64` | `macos-15` | macOS 15 or later | |
+| `linux-x86_64` | `ubuntu-24.04` | glibc 2.39 (Ubuntu 24.04), x86-64-v3 (AVX2) | |
+| `linux-arm64` | `ubuntu-24.04-arm` | glibc 2.39 (Ubuntu 24.04) | |
+| `windows-x86_64` | `windows-2025` | x86-64-v3 (AVX2) | Experimental |
+| `windows-arm64` | `windows-11-arm` | Windows 11 | Experimental |
+
+Not built:
+
+- **Intel macOS**: deliberately not supported.
+- **32-bit Windows (x86)**: Blood has no `i686` target, so it cannot be built.
+- **musl Linux** (such as Alpine): the Linux executables link against glibc.
+
+### Linux
+
+Linux builds run directly on the Ubuntu runners, so the released executables need a recent glibc. An AlmaLinux 8
+container would lower that requirement, but on its glibc 2.28 Blood cannot start a process in another directory, and
+`blood pkg fetch` fails with `pkg: /usr/bin/git failed`. An AlmaLinux 9 container (glibc 2.34) did not have this problem
+in a local arm64 trial; it is the route to try if older distributions need support.
+
+### Windows
+
+Blood 0.0.19 has no Windows toolchain archive, so Windows executables are built in two steps:
+
+1. The `linux-x86_64` job runs `blood build --emit ir --target <triple>` for both Windows targets.
+2. A Windows runner compiles and links that LLVM IR with its own clang, lld-link, MSVC and Windows SDK
+   ([`scripts/ci/link-windows.ps1`](../scripts/ci/link-windows.ps1)), then embeds the application manifest (UTF-8 code
+   page and long paths).
+
+The packaged executable must pass a smoke test on its target platform: help, version, `init`, `pack`, `validate`,
+`unpack` and file comparisons. Blood's full test suite runs on the Unix hosts, not on Windows. A Windows-only failure
+blocks publication for every platform.
+
+## What is pinned
+
+- **Blood 0.0.19**: [`scripts/ci/install-blood.sh`](../scripts/ci/install-blood.sh) checks each archive against a
+  SHA-256 recorded in the script.
+- **Blood packages**: `package.lock` records their commits and content hashes.
+- **Actions**: referenced by commit SHA.
+
+Runner images, and therefore clang and the system libraries, are not pinned. Builds are not reproducible byte for byte.
+Only the `publish` job can write to the repository, and it runs nothing that a build produced.
+
+To move to another Blood release, change the version and all three digests in `install-blood.sh`, update the lock with
+`blood pkg update`, and update the version named in `README.md` and here. Refresh the notices in `licenses/blood/` from the same Blood tag.
+
+## Build the assets locally
+
+From the repository root, with Blood 0.0.19 and Clang 16 or newer:
+
+```fish
+sh scripts/ci/gate.sh
+blood build -o bmcpb
+sh scripts/ci/package.sh ./bmcpb (sh scripts/ci/version.sh) macos-arm64 dist   # name your own platform
+```

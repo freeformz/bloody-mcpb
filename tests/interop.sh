@@ -285,7 +285,7 @@ INIT_TYPES="node python binary uv"
 if [ $run_bm -eq 1 ]; then
 	echo "# bmcpb: $BMCPB"
 
-	prints "--version" "bmcpb 0.1.0" bm --version
+	prints "--version" "bmcpb $(sh scripts/ci/version.sh)" bm --version
 	ok "--help" bm --help
 	exits 2 "an unknown command is a usage error" frobnicate
 	exits 2 "unpack without a bundle is a usage error" unpack

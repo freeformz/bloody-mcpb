@@ -9,6 +9,13 @@ inside a bundle may still require its own runtime.
 > Do not use it for production signing or trust decisions. `verify` checks signature integrity,
 > not the publisher's identity or certificate trust. See [signature limitations](docs/signatures.md).
 
+## Install
+
+[GitHub Releases](https://github.com/freeformz/bloody-mcpb/releases) are published from version tags.
+Choose the `.tar.gz` for macOS ARM64, Linux x86-64/ARM64 or Windows x86-64/ARM64, verify its
+[checksum](docs/releasing.md#assets), then extract it. The archive contains `bmcpb` (`bmcpb.exe` on Windows),
+these docs and license notices. Raw executables are available separately. Before the first release, build from source.
+
 ## Build
 
 Use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Clang 16 or newer.
@@ -55,3 +62,5 @@ is experimental and adds `uv` support.
 ## License
 
 [Apache License, Version 2.0](LICENSE). Independent implementation, not affiliated with Anthropic or the MCP project.
+Binaries include code from [Blood 0.0.19](licenses/blood/LICENSE); see its
+[third-party notices](licenses/blood/THIRD-PARTY-NOTICES.md).

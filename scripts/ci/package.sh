@@ -2,7 +2,7 @@
 # Turn one built executable into the two release assets for its platform, smoke testing the archived copy:
 #
 #   OUTDIR/bmcpb-VERSION-PLATFORM[.exe]     the executable itself
-#   OUTDIR/bmcpb-VERSION-PLATFORM.tar.gz    bmcpb[.exe], LICENSE and README.md in a directory of the same name
+#   OUTDIR/bmcpb-VERSION-PLATFORM.tar.gz    bmcpb[.exe], docs and licenses in a directory of the same name
 #
 #   scripts/ci/package.sh BINARY VERSION PLATFORM OUTDIR
 #
@@ -28,6 +28,7 @@ cp "$bin" "$outdir/$stem$ext"
 cp "$bin" "$tmp/stage/$stem/bmcpb$ext"
 chmod 0755 "$outdir/$stem$ext" "$tmp/stage/$stem/bmcpb$ext"
 cp LICENSE README.md "$tmp/stage/$stem/"
+cp -R docs licenses "$tmp/stage/$stem/"
 
 # COPYFILE_DISABLE stops macOS tar from adding "._" metadata files.
 COPYFILE_DISABLE=1 tar -czf "$outdir/$stem.tar.gz" -C "$tmp/stage" "$stem"

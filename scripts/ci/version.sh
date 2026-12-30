@@ -17,4 +17,8 @@ if [ -n "$tag" ] && [ "$tag" != "v$version" ]; then
     echo "version: tag '$tag' does not match package.blood version '$version' (want 'v$version')" >&2
     exit 1
 fi
+if ! grep -Fq "version: \"$version\"" mcpb/package.blood; then
+    echo 'version: library and executable package versions differ' >&2
+    exit 1
+fi
 printf '%s\n' "$version"
