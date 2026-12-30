@@ -31,6 +31,18 @@ published as a GitHub pre-release. Build metadata (`+...`) is not accepted.
 If a run fails before the `publish` job, nothing has been published. If `publish` itself fails, delete any draft release
 it left before running it again.
 
+## Update the GitHub Action after publishing
+
+CLI releases and action revisions are separate. Keep the action on the previous published binary while cutting a
+new CLI release. Once the release is public:
+
+1. Compare the raw Linux and macOS executables against the workflow's `release-assets` artifact and `SHA256SUMS`.
+2. Update `release_version` and the three SHA-256 pins in `scripts/action/setup.sh` together. Commit the action.
+3. Pin the new action commit in `.github/workflows/publish-mcpb.yml` in a subsequent commit. Update the action and
+   publisher references in `docs/github-actions.md`. Preserve the pinned commits on `main` (do not squash them).
+4. Check `action-test` on all three supported runners, including the reusable publisher's dry run, before updating
+   consumers. An action pinned to a particular commit continues to install that revision's selected release.
+
 ## Dry run
 
 A manual run does everything except publish:
