@@ -46,7 +46,7 @@ test "help and version warn about the cryptography and exit 0" {
             assert stdout()?.contains("unaudited")
         }
         assert run(["--version"]) == 0
-        assert stdout()? == "bmcpb 0.1.0\n"
+        assert stdout()? == "bmcpb 0.1.1\n"
     }
 }
 

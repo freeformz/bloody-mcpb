@@ -21,7 +21,7 @@ priv fn kind_name(kind: ServerKind) -> str {
 @derive(cli.Command)
 @cli.Command(
     name: "bmcpb",
-    version: "bmcpb 0.1.0",
+    version: "bmcpb 0.1.1",
     about: "Build, inspect and sign MCP Bundles (.mcpb)",
     after_help: "Outputs are never overwritten without --force.\n\nWARNING: Blood cryptography is pre-alpha and unaudited; not for production. Verification checks integrity only, not trust.",
 )
