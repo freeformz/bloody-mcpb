@@ -5,6 +5,35 @@ files, keep that publisher. For a release that consists **only of MCP bundles**,
 [reusable workflow](../.github/workflows/publish-mcpb.yml) publishes the bundles and checksums to GitHub Releases.
 Neither component publishes to an MCP registry or signs bundles.
 
+## Choose a ref
+
+The setup action and the reusable publisher both accept these refs:
+
+| Ref | What you get |
+|---|---|
+| Full commit SHA | An immutable supply-chain pin. Used in the examples below. |
+| `action-vMAJOR.MINOR.PATCH` | The action release that installs that `bmcpb` version. By policy, the tag never moves. |
+| `action-vMAJOR.MINOR` | The latest stable patch in that series. The tag moves, so your workflow changes without an edit. |
+
+For example, to follow the latest 0.1 patch in a setup step:
+
+```yaml
+- uses: freeformz/bloody-mcpb@action-v0.1
+```
+
+For the publisher, a fixed release looks like
+`uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@action-v0.1.1` in the calling job.
+
+Use SHA refs in release jobs, especially the publisher, which gets `contents: write`. Someone with write access to
+this repository can change a tag. To find the commit behind one (keep the `^{}`; without it you get the tag object):
+
+```sh
+git ls-remote https://github.com/freeformz/bloody-mcpb 'refs/tags/action-v0.1.1^{}'
+```
+
+`action-v*` tags are separate from CLI `v*` tags, which don't say what the action installs: the action at `@v0.1.1`
+installs `bmcpb` 0.1.0. A clone holding an older minor tag may reject `git fetch --tags`.
+
 ## Use an existing generator (Paperless-ngx)
 
 Add this step to the **build** job after checkout and tool setup, before running your packaging script:
@@ -89,6 +118,5 @@ repository**. The workflow never overwrites an existing release. Use trusted tag
   in setup mode). The job also gets `MCPB` and `bmcpb` on `PATH` for subsequent steps.
 - **Runners:** Ubuntu 24.04 x86-64 (AVX2) or ARM64, and macOS 15 ARM64. Requires Bash, curl and `sha256sum` or
   `shasum`. The runner OS does not restrict the target platforms of the servers being packaged.
-- **Pinning:** use the commit SHAs in the examples. CLI release tags identify the downloadable assets, not the action
-  revision that installs them. For example, the action at `@v0.1.1` still installs `bmcpb` 0.1.0. The reusable publisher
-  pins the same setup action as the examples. Update both workflow references when upgrading.
+- **Upgrading:** see [Choose a ref](#choose-a-ref). The reusable publisher pins its own setup action by SHA, whichever
+  ref you call it by. When upgrading, update both the setup and publisher references.

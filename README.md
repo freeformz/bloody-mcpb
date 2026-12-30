@@ -24,6 +24,9 @@ pack a staged directory, or publish validated `.mcpb` assets and `SHA256SUMS` to
 The action downloads a prebuilt release binary and checks its pinned SHA-256. No compiler or write access is
 needed for packaging. Publication is a separate, opt-in job.
 
+Pin a commit SHA, or use an action tag: `action-v0.1.1` (fixed release) or `action-v0.1` (latest stable 0.1.x).
+CLI `v*` tags don't select the binary the action installs. See [Choose a ref](docs/github-actions.md#choose-a-ref).
+
 ## Build
 
 On Linux x86-64/ARM64 or macOS ARM64, use [mise](https://mise.jdx.dev) 2026.12.21 or newer and Clang 16 or newer.
