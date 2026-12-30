@@ -10,12 +10,12 @@ Neither component publishes to an MCP registry or signs bundles.
 Add this step to the **build** job after checkout and tool setup, before running your packaging script:
 
 ```yaml
-- uses: freeformz/bloody-mcpb@c7658a1a00dda165a6a44a57ee45e660aee1b7af
+- uses: freeformz/bloody-mcpb@0b7d0b2a78a969ca50170d32b80746ea47b34e27
 ```
 
 The next step can call `bmcpb` on `PATH` or use the absolute executable path in `$MCPB`. There is no need for a Node.js
 step solely for MCPB, a compiler or a write token. The action downloads the raw executable from
-[the v0.1.0 release](https://github.com/freeformz/bloody-mcpb/releases/tag/v0.1.0). It compares the SHA-256 against
+[the v0.1.1 release](https://github.com/freeformz/bloody-mcpb/releases/tag/v0.1.1). It compares the SHA-256 against
 the digest stored in the action **before** running the binary. A missing asset, checksum mismatch or unexpected
 version fails the step. There is no fallback to building from source.
 
@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
       - run: mkdir -p dist
-      - uses: freeformz/bloody-mcpb@c7658a1a00dda165a6a44a57ee45e660aee1b7af
+      - uses: freeformz/bloody-mcpb@0b7d0b2a78a969ca50170d32b80746ea47b34e27
         with:
           bundle-dir: extension
           output: dist/weather.mcpb
@@ -62,7 +62,7 @@ jobs:
     needs: bundle
     permissions:
       contents: write
-    uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@55b15d1dc4aeed63af92e1ec33905581360d5d8f
+    uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@3083c38b058c95e20d4ad72425589ca492fb6f43
     with:
       artifact: bundles
       publish: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
@@ -89,6 +89,6 @@ repository**. The workflow never overwrites an existing release. Use trusted tag
   in setup mode). The job also gets `MCPB` and `bmcpb` on `PATH` for subsequent steps.
 - **Runners:** Ubuntu 24.04 x86-64 (AVX2) or ARM64, and macOS 15 ARM64. Requires Bash, curl and `sha256sum` or
   `shasum`. The runner OS does not restrict the target platforms of the servers being packaged.
-- **Pinning:** use the commit SHAs in the examples. CLI release tags identify the downloadable assets; `v0.1.0`
-  predates the action and is **not** an action ref. The reusable publisher pins the same binary-only setup action
-  for validation. Update both workflow references when upgrading.
+- **Pinning:** use the commit SHAs in the examples. CLI release tags identify the downloadable assets, not the action
+  revision that installs them. For example, the action at `@v0.1.1` still installs `bmcpb` 0.1.0. The reusable publisher
+  pins the same setup action as the examples. Update both workflow references when upgrading.
