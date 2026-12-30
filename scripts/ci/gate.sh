@@ -5,6 +5,7 @@ set -eu
 blood --version
 # Fetches the dependencies at the commits and hashes recorded in package.lock.
 blood pkg fetch
-blood check
-blood lint
-blood test
+# --frozen: Blood resolves dependencies as locked and fetched, without downloading any. It does not sandbox the network.
+blood check --frozen
+blood lint --frozen
+blood test --frozen

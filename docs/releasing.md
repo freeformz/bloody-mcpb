@@ -8,8 +8,10 @@ Pushing a `v*` tag builds `bmcpb` on every supported platform and publishes a Gi
 | [`ci.yml`](../.github/workflows/ci.yml) | pull requests, pushes to `main` | `build.yml` |
 | [`release.yml`](../.github/workflows/release.yml) | `v*` tags, manual dispatch | `build.yml`, collects the assets, writes `SHA256SUMS`, publishes on a tag |
 
-The gate is `blood pkg fetch`, `check`, `lint` and `test` ([`scripts/ci/gate.sh`](../scripts/ci/gate.sh)). Linux and
-macOS also run the CLI tests in `tests/interop.sh`. Every platform must pass before anything is published.
+The gate is `blood pkg fetch`, then `check`, `lint` and `test` with `--frozen`
+([`scripts/ci/gate.sh`](../scripts/ci/gate.sh)). Builds, including the Windows IR, use `--frozen` too: Blood resolves
+dependencies only as locked and already fetched, without downloading any. This is not a network sandbox. Linux and macOS
+also run the CLI tests in `tests/interop.sh`. Every platform must pass before anything is published.
 
 ## Cut a release
 
@@ -93,7 +95,7 @@ Linux builds run directly on Ubuntu 24.04. Older distributions may work but are 
 Blood publishes an experimental Windows x86-64 toolchain but no native Windows ARM64 toolchain.
 We build both Windows executables with the same pinned Linux compiler in two steps:
 
-1. The `linux-x86_64` job runs `blood build --emit ir --target <triple>` for both Windows targets.
+1. The `linux-x86_64` job runs `blood build --frozen --emit ir --target <triple>` for both Windows targets.
 2. A Windows runner compiles and links that LLVM IR with its own clang, lld-link, MSVC and Windows SDK
    ([`scripts/ci/link-windows.ps1`](../scripts/ci/link-windows.ps1)), then embeds the application manifest (UTF-8 code
    page and long paths).
@@ -104,7 +106,7 @@ blocks publication for every platform.
 
 ## What is pinned
 
-- **Blood 0.0.26**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
+- **Blood 0.0.28**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
   SHA-256 of the archive for Linux x86-64, Linux ARM64 and macOS ARM64. Builds install with
   [mise](https://mise.jdx.dev) in locked mode, which refuses a tool or platform missing from the lockfile and a download
   with another digest. CI does not cache the toolchain, and fails if `mise.lock` does not match `mise.toml`.
@@ -143,6 +145,6 @@ From the repository root, with the tools [set up](../README.md#build) and Clang 
 
 ```fish
 sh scripts/ci/gate.sh
-blood build -o bmcpb
+blood build --frozen -o bmcpb
 sh scripts/ci/package.sh ./bmcpb (sh scripts/ci/version.sh) macos-arm64 dist   # name your own platform
 ```

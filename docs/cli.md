@@ -133,3 +133,7 @@ Results go to standard output. Errors (`error: ...`), notes and the cryptography
 | 0 | Success |
 | 1 | The command failed |
 | 2 | The command line was not understood |
+
+`--help` and `--version` exit 1, without a message, if a write to standard output reports an error. A closed pipe is
+different: on Linux and macOS, `SIGPIPE` normally terminates `bmcpb`; if `SIGPIPE` is ignored, they exit 0. On macOS,
+a standard output descriptor already closed at startup is not reported as a write error, so they also exit 0.
