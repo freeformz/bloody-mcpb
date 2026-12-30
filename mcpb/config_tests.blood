@@ -1,0 +1,260 @@
+namespace mcpb
+
+priv fn config_context(platform: Platform, move values: Map<str, ConfigValue>) -> LaunchContext {
+    LaunchContext { platform, bundle_dir: "/ext", home: .Some("/home/u"), values }
+}
+
+priv fn config_quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.to_str() ?? "?"
+}
+
+/// A manifest with the given `mcp_config` members and `user_config` object.
+priv fn config_manifest(mcp_config: str, user_config: str) -> str {
+    let out = r#"{"server": {"mcp_config": {"#
+    out.push(mcp_config)
+    out.push(r#"}}, "user_config": "#)
+    out.push(user_config)
+    out.push("}")
+    out
+}
+
+priv fn config_ready(move resolution: Resolution) -> LaunchConfig fails { Error } {
+    match move resolution {
+        .Ready(launch) => launch,
+        .MissingConfig(_) => fail Error { message: "missing config" },
+        .NoLaunchConfig => fail Error { message: "no launch config" },
+    }
+}
+
+/// Arbitrary short text heavy in the characters that placeholders and JSON are made of.
+priv fn config_draw_text(mut t: std.Tape) -> str {
+    let pieces = ["$", "{", "}", "$${", "HOME", "__dirname", "/", "a", " ", "\"", "\\", "é", "user_config.", "\n"]
+    let out = ""
+    for _ in 0..t.pick(9) {
+        out.push(pieces[t.pick(pieces.len())])
+    }
+    out
+}
+
+test "config: expands built-ins, system directories and user values" {
+    let manifest = config_manifest(
+        r#""command": "${__dirname}${/}bin", "args": ["${HOME}${pathSeparator}x", "--n=${user_config.n}",
+           "${user_config.flag}", "${unknown}", "${DESKTOP}", "a${b${HOME}}"], "env": {"K": "${user_config.key}"}"#,
+        r#"{"n": {"default": 30.0}, "flag": {"default": false}, "key": {"required": true}}"#,
+    )
+    let values: Map<str, ConfigValue> = Map.new()
+    values.insert("key", .Text("s3cret"))
+    let launch = config_ready(resolve_launch(manifest, config_context(.Win32, move values))?)?
+    assert launch.command == "/ext\\bin"
+    assert launch.args == ["/home/u\\x", "--n=30", "false", "$${unknown}", "$${DESKTOP}", "a$${b/home/u}"]
+    assert launch.env.get("K")? == "s3cret"
+}
+
+test "config: a platform override replaces whole fields, and an empty command keeps the base" {
+    let manifest = config_manifest(
+        r#""command": "base", "args": ["a"], "env": {"A": "1", "B": "2"},
+           "platform_overrides": {"darwin": {"command": "", "env": {"C": "3"}}, "win32": {"command": "w", "args": []}}"#,
+        "{}",
+    )
+    let mac = config_ready(resolve_launch(manifest, config_context(.Darwin, Map.new()))?)?
+    assert mac.command == "base"
+    assert mac.args == ["a"]
+    assert mac.env.len() == 1 && mac.env.get("C")? == "3"
+    let windows = config_ready(resolve_launch(manifest, config_context(.Win32, Map.new()))?)?
+    assert windows.command == "w"
+    assert windows.args.is_empty()
+    assert windows.env.len() == 2
+    let linux = config_ready(resolve_launch(manifest, config_context(.Linux, Map.new()))?)?
+    assert linux.command == "base" && linux.env.len() == 2
+}
+
+test "config: required options are reported and defaults do not satisfy them" {
+    let manifest = config_manifest(
+        r#""command": "c""#,
+        r#"{"a": {"required": true, "default": "d"}, "b": {"required": true}, "c": {}, "d": {"required": true}}"#,
+    )
+    let values: Map<str, ConfigValue> = Map.new()
+    values.insert("b", .List(["x", ""]))
+    values.insert("d", .Bool(false))
+    assert missing_required(manifest, values)? == ["a", "b"]
+    let resolution = resolve_launch(manifest, config_context(.Linux, move values))?
+    assert resolution is .MissingConfig(_)
+    if resolution is .MissingConfig(missing) { assert missing == ["a", "b"] }
+}
+
+test "config: list values splice into args only as a whole argument" {
+    let manifest = config_manifest(
+        r#""command": "c", "args": ["${user_config.dirs}", "--d=${user_config.dirs}", "${user_config.none}"],
+           "env": {"D": "${user_config.dirs}"}"#,
+        r#"{"dirs": {"default": ["${HOME}/a", "${DOCUMENTS}", "${user_config.x}"]}, "none": {"default": []}}"#,
+    )
+    let launch = config_ready(resolve_launch(manifest, config_context(.Linux, Map.new()))?)?
+    assert launch.args == ["/home/u/a", "$${DOCUMENTS}", "$${user_config.x}", "--d=$${user_config.dirs}"]
+    assert launch.env.get("D")? == "$${user_config.dirs}"
+}
+
+test "config: manifests without a launch configuration" {
+    for manifest in ["{}", r#"{"server": {"type": "uv"}}"#] {
+        let resolution = resolve_launch(manifest, config_context(.Linux, Map.new()))?
+        assert resolution is .NoLaunchConfig
+    }
+}
+
+test "config: malformed manifests fail" {
+    let bad = [
+        "",
+        "[]",
+        r#"{"server": 1}"#,
+        r#"{"server": {"mcp_config": {}}}"#,
+        r#"{"server": {"mcp_config": {"command": 1}}}"#,
+        r#"{"server": {"mcp_config": {"command": "c", "args": "a"}}}"#,
+        r#"{"server": {"mcp_config": {"command": "c", "args": [1]}}}"#,
+        r#"{"server": {"mcp_config": {"command": "c", "env": {"A": null}}}}"#,
+        r#"{"server": {"mcp_config": {"command": "c", "platform_overrides": []}}}"#,
+        r#"{"server": {"mcp_config": {"command": "c"}}, "user_config": {"a": 1}}"#,
+        r#"{"server": {"mcp_config": {"command": "c"}}, "user_config": {"a": {"required": "yes"}}}"#,
+        r#"{"server": {"mcp_config": {"command": "c"}}, "user_config": {"a": {"default": {}}}}"#,
+    ]
+    for manifest in bad {
+        let outcome = try { resolve_launch(manifest, config_context(.Linux, Map.new()))? }
+        assert outcome.is_err()
+    }
+}
+
+test "config: expansion is bounded" {
+    let big = std.text.join(Vec.filled(4096, "x"), "")
+    let repeated = std.text.join(Vec.filled(400, "$${user_config.big}"), "")
+    let quoted = config_quote(repeated)
+    let members = "\"command\": \"c\", \"args\": [$quoted]"
+    let manifest = config_manifest(members, "{}")
+    let values: Map<str, ConfigValue> = Map.new()
+    values.insert("big", .Text(big))
+    let outcome = try { resolve_launch(manifest, config_context(.Linux, move values))? }
+    assert outcome.is_err()
+}
+
+test "config: platform names round-trip" {
+    let platforms: Vec<Platform> = [.Darwin, .Win32, .Linux]
+    for platform in platforms {
+        assert Platform.from_name(platform.name()) == .Some(platform)
+    }
+    assert Platform.from_name("freebsd") == .None
+}
+
+test "config: numbers are written as JavaScript writes them" {
+    assert config_number_text(0.0) == "0"
+    assert config_number_text(-0.0) == "0"
+    assert config_number_text(30.0) == "30"
+    assert config_number_text(-12.5) == "-12.5"
+    assert config_number_text(0.000001) == "0.000001"
+    assert config_number_text(0.0000001) == "1e-7"
+    assert config_number_text(100000000000000000000.0) == "100000000000000000000"
+    assert config_number_text(1e21) == "1e+21"
+    assert config_number_text(123456789012345678.0) == "123456789012345680"
+}
+
+test "config property: number text reads back as the same number" {
+    verify.property(seed: 11, trials: 500) { mut t =>
+        let numerator = t.int_span(-1000000000, 1000000000).to_f64()
+        let x = numerator / t.uint_span(1, 100000).to_f64()
+        let y = if t.bool() { x * 1e15 } else { x / 1e12 }
+        (std.num.parse_f64(config_number_text(x)) ?? std.f64.NAN) == x
+            && (std.num.parse_f64(config_number_text(y)) ?? std.f64.NAN) == y
+    }
+}
+
+test "config property: user values are inserted verbatim and never rescanned" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let value = config_draw_text(mut t)
+        let manifest = config_manifest(
+            r#""command": "c", "args": ["<${user_config.v}>", "${user_config.v}"], "env": {"V": "${user_config.v}"}"#,
+            "{}",
+        )
+        let values: Map<str, ConfigValue> = Map.new()
+        values.insert("v", .Text(value.clone()))
+        let launch = config_ready(resolve_launch(manifest, config_context(.Linux, move values))?)?
+        launch.args == ["<$value>", value.clone()] && (launch.env.get("V") ?? "") == value
+    }
+}
+
+test "config property: text without placeholders is unchanged" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let text = config_draw_text(mut t).replace("$${", "{")
+        let quoted = config_quote(text)
+        let members = "\"command\": \"c\", \"args\": [$quoted]"
+        let manifest = config_manifest(members, "{}")
+        let launch = config_ready(resolve_launch(manifest, config_context(.Linux, Map.new()))?)?
+        launch.args == [text]
+    }
+}
+
+test "config property: a list splices in order between its neighbours" {
+    verify.property(seed: 14, trials: 200) { mut t =>
+        let items = t.vec(6) { mut t => config_draw_text(mut t) }
+        let manifest = config_manifest(r#""command": "c", "args": ["first", "${user_config.l}", "last"]"#, "{}")
+        let values: Map<str, ConfigValue> = Map.new()
+        values.insert("l", .List(items.clone()))
+        let launch = config_ready(resolve_launch(manifest, config_context(.Linux, move values))?)?
+        let want: Vec<str> = ["first"]
+        for item in items {
+            want.push(item.clone())
+        }
+        want.push("last")
+        launch.args == want
+    }
+}
+
+test "config property: a required option is missing exactly when its value is empty" {
+    verify.property(seed: 15, trials: 200) { mut t =>
+        let manifest = config_manifest(r#""command": "c""#, r#"{"k": {"required": true}}"#)
+        let values: Map<str, ConfigValue> = Map.new()
+        let empty = match t.pick(3) {
+            0 => true,
+            1 => {
+                let text = config_draw_text(mut t)
+                let empty = text.is_empty()
+                values.insert("k", .Text(text))
+                empty
+            },
+            _ => {
+                let items = t.vec(3) { mut t => config_draw_text(mut t) }
+                let empty = items.is_empty() || items.any({ item => item.is_empty() })
+                values.insert("k", .List(items))
+                empty
+            },
+        }
+        missing_required(manifest, values)?.is_empty() != empty
+    }
+}
+
+test "config property: arbitrary manifests resolve or fail without trapping" {
+    verify.property(seed: 16, trials: 500) { mut t =>
+        let pieces = [
+            "{", "}", "[", "]", ",", ":", "\"server\"", "\"mcp_config\"", "\"command\"", "\"args\"", "\"env\"",
+            "\"user_config\"", "\"default\"", "\"required\"", "\"$${user_config.a}\"", "\"a\"", "true", "1e999",
+            "null", "\"$${}\"",
+        ]
+        let manifest = ""
+        for _ in 0..t.pick(24) {
+            manifest.push(pieces[t.pick(pieces.len())])
+        }
+        let outcome = try { resolve_launch(manifest, config_context(.Linux, Map.new()))? }
+        outcome.is_ok() || outcome.is_err()
+    }
+}
+
+test "config property: arbitrary templates expand without trapping" {
+    verify.property(seed: 17, trials: 500) { mut t =>
+        let template = config_draw_text(mut t)
+        let default_text = config_draw_text(mut t)
+        let quoted_template = config_quote(template)
+        let quoted_default = config_quote(default_text)
+        let members = "\"command\": \"c\", \"args\": [$quoted_template]"
+        let options = "{\"a\": {\"default\": $quoted_default}}"
+        let manifest = config_manifest(members, options)
+        let launch = config_ready(resolve_launch(manifest, config_context(.Linux, Map.new()))?)?
+        launch.args.len() == 1
+    }
+}

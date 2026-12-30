@@ -1,0 +1,153 @@
+// `${name}` expansion. It is a single pass over manifest text: substituted values are never rescanned, so a value
+// containing `${...}` stays literal.
+namespace mcpb
+
+/// Bounds what expansion may produce, so that a small manifest repeating a large value cannot exhaust memory.
+priv const CONFIG_MAX_EXPANDED_BYTES: u64 = 1048576
+
+priv fn config_too_large() -> Error { Error { message: "expanded launch configuration exceeds 1 MiB" } }
+
+/// Charges `bytes`, plus one for the string itself, against the remaining `budget`.
+priv fn config_charge(mut budget: u64, bytes: u64) fails { Error } {
+    if bytes >= budget { fail config_too_large() }
+    budget -= bytes + 1
+}
+
+/// The text a value takes inside a string. A list has none.
+priv fn config_value_text(value: ConfigValue) -> Option<str> {
+    match value {
+        .Text(text) => .Some(text.clone()),
+        .Number(number) => .Some(config_number_text(number)),
+        .Bool(flag) => .Some(if flag { "true" } else { "false" }),
+        .List(_) => .None,
+    }
+}
+
+/// Replaces every `${name}` in `template` that names a scalar variable. Unknown and list variables stay as written.
+priv fn config_expand(variables: Map<str, ConfigValue>, template: str, mut budget: u64) -> str fails { Error } {
+    let out = ""
+    let done: u64 = 0
+    loop {
+        let close = try { template.find_from("}", done)? } catch { NotFound => break }
+        let segment: view str = template[done..close]
+        let open: Option<u64> = .None
+        let from: u64 = 0
+        loop {
+            let at = try { segment.find_from("$${", from)? } catch { NotFound => break }
+            open = .Some(at)
+            from = at + 2
+        }
+        let replacement: Option<str> = if open is .Some(at) {
+            let name: str = segment[at + 2..segment.len()]
+            if variables.get_view(name) is .Some(value) { config_value_text(value) } else { .None }
+        } else {
+            .None
+        }
+        if replacement is .Some(text) {
+            let head: view str = segment[0..(open ?? 0)]
+            if out.len() + head.len() + text.len() >= budget { fail config_too_large() }
+            out.push(head)
+            out.push(text)
+        } else {
+            out.push(segment)
+            out.push("}")
+        }
+        done = close + 1
+    }
+    out.push(template[done..template.len()])
+    config_charge(mut budget, out.len())?
+    out
+}
+
+/// The variable name when `item` is exactly one `${user_config.KEY}` placeholder.
+priv fn config_whole_user_config(item: str) -> Option<str> {
+    if !item.starts_with("$${user_config.") { return .None }
+    let close = try { item.find_from("}", 0)? } catch { NotFound => return .None }
+    if close + 1 != item.len() { return .None }
+    .Some(item[2..close].clone())
+}
+
+/// Expands one argument, splicing in every selection when it is exactly a list option's placeholder.
+priv fn config_expand_arg(
+    variables: Map<str, ConfigValue>,
+    item: str,
+    mut args: Vec<str>,
+    mut budget: u64,
+) fails { Error } {
+    if config_whole_user_config(item) is .Some(name) {
+        if variables.get_view(name) is .Some(value) {
+            if value is .List(selections) {
+                for selection in selections {
+                    config_charge(mut budget, selection.len())?
+                    args.push(selection.clone())
+                }
+                return
+            }
+        }
+    }
+    args.push(config_expand(variables, item, mut budget)?)
+}
+
+priv fn config_add_directory(mut variables: Map<str, ConfigValue>, name: str, path: Option<str>) {
+    if path is .Some(value) { variables.insert(name.clone(), .Text(value.clone())) }
+}
+
+/// The variables placeholders can name. Defaults may use the built-in variables, but not other options.
+priv fn config_variables(
+    context: LaunchContext,
+    options: Map<str, ConfigOption>,
+) -> Map<str, ConfigValue> fails { Error } {
+    let variables: Map<str, ConfigValue> = Map.new()
+    variables.insert("__dirname", .Text(context.bundle_dir.clone()))
+    variables.insert("pathSeparator", .Text(context.platform.path_separator()))
+    variables.insert("/", .Text(context.platform.path_separator()))
+    config_add_directory(mut variables, "HOME", context.home)
+    config_add_directory(mut variables, "DESKTOP", context.desktop)
+    config_add_directory(mut variables, "DOCUMENTS", context.documents)
+    config_add_directory(mut variables, "DOWNLOADS", context.downloads)
+
+    let budget = CONFIG_MAX_EXPANDED_BYTES
+    let defaults: Map<str, ConfigValue> = Map.new()
+    for name in options.keys_view() {
+        if context.values.contains(name) { continue }
+        let .Some(option) = options.get_view(name) else { continue }
+        let .Some(fallback) = option.default else { continue }
+        let expanded: ConfigValue = match fallback {
+            .Text(text) => .Text(config_expand(variables, text, mut budget)?),
+            .Number(number) => .Number(number),
+            .Bool(flag) => .Bool(flag),
+            .List(items) => {
+                let selections: Vec<str> = []
+                for item in items {
+                    selections.push(config_expand(variables, item, mut budget)?)
+                }
+                .List(selections)
+            },
+        }
+        defaults.insert("user_config.$name", expanded)
+    }
+    for (name, value) in move defaults.into_entries() {
+        variables.insert(name, value)
+    }
+
+    for name in context.values.keys_view() {
+        let .Some(value) = context.values.get_view(name) else { continue }
+        variables.insert("user_config.$name", value.to_owned())
+    }
+    variables
+}
+
+priv fn config_expand_launch(variables: Map<str, ConfigValue>, launch: LaunchConfig) -> LaunchConfig fails { Error } {
+    let budget = CONFIG_MAX_EXPANDED_BYTES
+    let command = config_expand(variables, launch.command, mut budget)?
+    let args: Vec<str> = []
+    for item in launch.args {
+        config_expand_arg(variables, item, mut args, mut budget)?
+    }
+    let env: Map<str, str> = Map.new()
+    for name in launch.env.keys_view() {
+        let .Some(value) = launch.env.get_view(name) else { continue }
+        env.insert(name.clone(), config_expand(variables, value, mut budget)?)
+    }
+    LaunchConfig { command, args, env }
+}

@@ -1,0 +1,134 @@
+// Resolution of a bundle's launch configuration from manifest JSON. Behaviour follows the MCPB reference
+// (modelcontextprotocol/mcpb v2.1.2, src/shared/config.ts); docs/config.md lists the deliberate differences.
+//
+// Nothing here reads the environment or the file system, logs, or executes anything. Resolved launches and
+// configuration values may hold secrets, so their types deliberately do not implement std.Show and error messages
+// name keys, never values.
+namespace mcpb
+
+/// The platforms a manifest can target, named as Node's `process.platform`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Platform { Darwin, Win32, Linux }
+
+/// The platform called `name` ("darwin", "win32" or "linux"), or `.None`.
+pub fn Platform.from_name(name: str) -> Option<Platform> {
+    match name {
+        "darwin" => .Some(.Darwin),
+        "win32" => .Some(.Win32),
+        "linux" => .Some(.Linux),
+        _ => .None,
+    }
+}
+
+/// The name of `platform`, as used in `platform_overrides`.
+pub fn Platform.name(platform: Platform) -> str {
+    match platform {
+        .Darwin => "darwin",
+        .Win32 => "win32",
+        .Linux => "linux",
+    }
+}
+
+/// The value of `${pathSeparator}` and `${/}` on `platform`.
+pub fn Platform.path_separator(platform: Platform) -> str {
+    match platform {
+        .Darwin => "/",
+        .Win32 => "\\",
+        .Linux => "/",
+    }
+}
+
+/// A value a user chose for a `user_config` option.
+pub enum ConfigValue {
+    Text(str),
+    Number(f64),
+    Bool(bool),
+    /// The selections of an option with `multiple` set.
+    List(Vec<str>),
+}
+
+/// Everything about the host that resolution needs. A system directory left as `.None` leaves its placeholder
+/// unexpanded.
+pub struct LaunchContext {
+    pub platform: Platform,
+    /// The directory the bundle was unpacked into: `${__dirname}`.
+    pub bundle_dir: str,
+    pub home: Option<str> = .None,
+    pub desktop: Option<str> = .None,
+    pub documents: Option<str> = .None,
+    pub downloads: Option<str> = .None,
+    /// The user's chosen values, keyed by `user_config` option name.
+    pub values: Map<str, ConfigValue> = Map.new(),
+}
+
+/// How to start a bundle's MCP server. The host decides how to run it.
+pub struct LaunchConfig {
+    pub command: str,
+    pub args: Vec<str>,
+    /// Environment variables to set, in manifest order.
+    pub env: Map<str, str>,
+}
+
+/// The outcome of resolving a manifest.
+pub enum Resolution {
+    Ready(LaunchConfig),
+    /// Required options the user has not filled in, in manifest order.
+    MissingConfig(Vec<str>),
+    /// The manifest has no `server.mcp_config`: the host manages execution itself.
+    NoLaunchConfig,
+}
+
+/// Resolves how to start the server described by `manifest_json` on the host described by `context`.
+///
+/// This applies the platform's override, checks required options, fills in defaults and expands `${...}`
+/// placeholders. It checks the types of the fields it reads but is not a manifest validator: use `parse_manifest`
+/// for untrusted or unchecked manifests.
+///
+/// Fails when the manifest is not JSON, a field it reads has the wrong type, no command remains, or expansion would
+/// produce more than 1 MiB.
+pub fn resolve_launch(manifest_json: str, context: LaunchContext) -> Resolution fails { Error } {
+    let doc = try { std.json.Doc.parse(manifest_json)? } catch {
+        bad => fail Error { message: "manifest is not valid JSON at byte ${bad.offset()}" },
+    }
+    let root = doc.root()
+    config_require_object(root, "manifest")?
+    let .Some(server) = root.get("server") else { return .NoLaunchConfig }
+    config_require_object(server, "server")?
+    let .Some(mcp_config) = server.get("mcp_config") else { return .NoLaunchConfig }
+    config_require_object(mcp_config, "server.mcp_config")?
+
+    let launch = LaunchConfig { command: "", args: [], env: Map.new() }
+    config_apply_server(mut launch, mcp_config, "server.mcp_config")?
+    if mcp_config.get("platform_overrides") is .Some(overrides) {
+        config_require_object(overrides, "server.mcp_config.platform_overrides")?
+        let platform = context.platform.name()
+        if overrides.get(platform) is .Some(chosen) {
+            let path = "server.mcp_config.platform_overrides.$platform"
+            config_require_object(chosen, path)?
+            config_apply_server(mut launch, chosen, path)?
+        }
+    }
+    if launch.command.is_empty() { fail Error { message: "server.mcp_config has no command for this platform" } }
+
+    let options = config_read_options(root)?
+    let missing = config_missing(options, context.values)
+    if !missing.is_empty() { return .MissingConfig(missing) }
+
+    let variables = config_variables(context, options)?
+    .Ready(config_expand_launch(variables, launch)?)
+}
+
+/// The names of the required `user_config` options that `values` leaves empty, in manifest order. A value is empty
+/// when absent, "", an empty list, or a list containing "". As in the reference implementation, a `default` does
+/// not satisfy `required`.
+///
+/// Fails when the manifest is not JSON or its `user_config` is malformed.
+pub fn missing_required(manifest_json: str, values: Map<str, ConfigValue>) -> Vec<str> fails { Error } {
+    let doc = try { std.json.Doc.parse(manifest_json)? } catch {
+        bad => fail Error { message: "manifest is not valid JSON at byte ${bad.offset()}" },
+    }
+    let root = doc.root()
+    config_require_object(root, "manifest")?
+    let options = config_read_options(root)?
+    config_missing(options, values)
+}

@@ -1,0 +1,105 @@
+// Reading the parts of a manifest that launch resolution depends on.
+namespace mcpb
+
+priv struct ConfigOption {
+    required: bool,
+    default: Option<ConfigValue>,
+}
+
+priv fn config_require_object(node: std.json.DocNode, path: str) fails { Error } {
+    if !node.is_object() { fail Error { message: "$path must be an object" } }
+}
+
+priv fn config_require_string(node: std.json.DocNode, path: str) -> str fails { Error } {
+    let .Some(text) = node.as_str() else { fail Error { message: "$path must be a string" } }
+    text
+}
+
+priv fn config_string_list(node: std.json.DocNode, path: str) -> Vec<str> fails { Error } {
+    if !node.is_array() { fail Error { message: "$path must be an array of strings" } }
+    let items: Vec<str> = []
+    let elements = node.elems()
+    while elements.next(node) is .Some(element) {
+        items.push(config_require_string(element, "an item of $path")?)
+    }
+    items
+}
+
+/// Replaces each field of `launch` that `config` sets. Used for both the base configuration and the platform
+/// override, so an override's `args` or `env` replaces the base's rather than merging with it.
+priv fn config_apply_server(mut launch: LaunchConfig, config: std.json.DocNode, path: str) fails { Error } {
+    if config.get("command") is .Some(node) {
+        let command = config_require_string(node, "$path.command")?
+        if !command.is_empty() { launch.command = command }
+    }
+    if config.get("args") is .Some(node) {
+        launch.args = config_string_list(node, "$path.args")?
+    }
+    if config.get("env") is .Some(node) {
+        config_require_object(node, "$path.env")?
+        let env: Map<str, str> = Map.new()
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            let name = field.key_str()
+            let value = config_require_string(field.value, "$path.env.$name")?
+            env.insert(name, value)
+        }
+        launch.env = env
+    }
+}
+
+priv fn config_read_default(node: std.json.DocNode, path: str) -> ConfigValue fails { Error } {
+    if node.as_str() is .Some(text) { return .Text(text) }
+    if node.as_bool() is .Some(flag) { return .Bool(flag) }
+    if node.as_f64() is .Some(number) { return .Number(number) }
+    if node.is_array() { return .List(config_string_list(node, path)?) }
+    fail Error { message: "$path must be a string, number, boolean or array of strings" }
+}
+
+/// The manifest's `user_config` options. A repeated name keeps its first position and its last definition.
+priv fn config_read_options(root: std.json.DocNode) -> Map<str, ConfigOption> fails { Error } {
+    let options: Map<str, ConfigOption> = Map.new()
+    let .Some(user_config) = root.get("user_config") else { return options }
+    config_require_object(user_config, "user_config")?
+    let fields = user_config.fields()
+    while fields.next(user_config) is .Some(field) {
+        let name = field.key_str()
+        let node = field.value
+        config_require_object(node, "user_config.$name")?
+        let required = if node.get("required") is .Some(flag) {
+            let .Some(value) = flag.as_bool() else {
+                fail Error { message: "user_config.$name.required must be a boolean" }
+            }
+            value
+        } else {
+            false
+        }
+        let fallback: Option<ConfigValue> = if node.get("default") is .Some(value) {
+            .Some(config_read_default(value, "user_config.$name.default")?)
+        } else {
+            .None
+        }
+        options.insert(name, ConfigOption { required, default: fallback })
+    }
+    options
+}
+
+priv fn config_is_empty(value: ConfigValue) -> bool {
+    match value {
+        .Text(text) => text.is_empty(),
+        .Number(_) => false,
+        .Bool(_) => false,
+        .List(items) => items.is_empty() || items.any({ item => item.is_empty() }),
+    }
+}
+
+priv fn config_missing(options: Map<str, ConfigOption>, values: Map<str, ConfigValue>) -> Vec<str> {
+    let missing: Vec<str> = []
+    for name in options.keys_view() {
+        let .Some(option) = options.get_view(name) else { continue }
+        if !option.required { continue }
+        let empty = if values.get_view(name) is .Some(value) { config_is_empty(value) } else { true }
+        if empty { missing.push(name.clone()) }
+    }
+    missing
+}
