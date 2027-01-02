@@ -48,7 +48,7 @@ test "help and version warn about the cryptography and exit 0" {
             std.r#test.assert_contains("$command help", stdout()?, "unaudited")
         }
         assert run(["--version"]) == 0
-        assert stdout()? == "bmcpb 0.1.1\n"
+        assert stdout()? == "bmcpb 0.1.2\n"
     }
 }
 
