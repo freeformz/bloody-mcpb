@@ -136,7 +136,7 @@ blocks publication for every platform.
 
 ## What is pinned
 
-- **Blood 0.0.28**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
+- **Blood 0.0.30**: [`mise.toml`](../mise.toml) names the version and [`mise.lock`](../mise.lock) records the URL and
   SHA-256 of the archive for Linux x86-64, Linux ARM64 and macOS ARM64. Builds install with
   [mise](https://mise.jdx.dev) in locked mode, which refuses a tool or platform missing from the lockfile and a download
   with another digest. CI does not cache the toolchain, and fails if `mise.lock` does not match `mise.toml`.
@@ -146,6 +146,8 @@ blocks publication for every platform.
 - **Actions**: referenced by commit SHA.
 
 Runner images, and therefore clang and the system libraries, are not pinned. Builds are not reproducible byte for byte.
+Blood refuses a clang older than it supports: for ARM64 Linux and macOS targets that is Clang 18 or Apple Clang 17,
+which the `ubuntu-24.04-arm` and `macos-15` images provide; other targets need Clang 16.
 Only the `publish` job can write to the repository, and it runs nothing that a build produced.
 
 ## Update Blood
@@ -157,12 +159,15 @@ mise outdated --bump   # the pinned and the newest release
 ```
 
 Read the [release notes](https://github.com/anomalyco/blood/releases) first: Blood makes no compatibility promises
-before 1.0. Then, in one change:
+before 1.0. When skipping versions, review every intermediate release as well as the new one: its notes, its
+`UPGRADE.md` migration sheet and its `api-diff.txt`. Then, in one change:
 
 1. Set the version in `mise.toml`.
 2. Run `mise lock`, then `mise install` and `mise lock --check`. Commit `mise.toml` and `mise.lock` together. Compare the
    three new digests with the release's `SHA256SUMS.txt`. Do not edit `mise.lock` by hand.
-3. Move the dependencies to the matching tags with `blood pkg update`, then run the checks below.
+3. Move the dependencies to the matching tags with `blood pkg update`. Preview the migration across the whole range
+   with `blood rewrite --to NEW --from OLD`, apply what those reviews call for, such as a newer minimum Clang, then run
+   the checks below.
 4. Update the version named in `README.md`, `AGENTS.md`, and `docs/`.
 5. Refresh the notices in `licenses/blood/` from the same Blood tag.
 
@@ -171,7 +176,7 @@ To update mise or `jdx/mise-action`, change the `version` or the commit SHA (and
 
 ## Build the assets locally
 
-From the repository root, with the tools [set up](../README.md#build) and Clang 16 or newer:
+From the repository root, with the tools and Clang [set up](../README.md#build):
 
 ```fish
 sh scripts/ci/gate.sh

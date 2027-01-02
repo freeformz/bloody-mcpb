@@ -29,9 +29,11 @@ CLI `v*` tags don't select the binary the action installs. See [Choose a ref](do
 
 ## Build
 
-On Linux x86-64/ARM64 or macOS ARM64, use [mise](https://mise.jdx.dev) 2026.12.21 or newer and Clang 16 or newer.
-mise installs [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), as pinned in `mise.toml`, and
-checks the download against `mise.lock`. From the repository root:
+On Linux x86-64/ARM64 or macOS ARM64, use [mise](https://mise.jdx.dev) 2026.12.21 or newer and Clang: 16 or newer on
+Linux x86-64, 18 or newer on Linux ARM64, and Apple Clang 17 or newer (or Clang 18 or newer) on macOS. `BLOOD_CC` selects
+a compiler other than the default. mise installs
+[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), as pinned in `mise.toml`, and checks the
+download against `mise.lock`. From the repository root:
 
 ```sh
 mise trust       # once per checkout: allow mise to read mise.toml
@@ -82,5 +84,5 @@ is experimental and adds `uv` support.
 ## License
 
 [Apache License, Version 2.0](LICENSE). Independent implementation, not affiliated with Anthropic or the MCP project.
-Binaries include code from [Blood 0.0.28](licenses/blood/LICENSE); see its
+Binaries include code from [Blood 0.0.30](licenses/blood/LICENSE); see its
 [third-party notices](licenses/blood/THIRD-PARTY-NOTICES.md).

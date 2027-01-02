@@ -9,6 +9,17 @@ blood test
 ```
 
 Unit and property tests live next to the code in `*_tests.blood` files. Property tests use the `verify` package.
+Without a target, `blood check` and `blood test` cover the whole workspace.
+`blood-lint.json` enables Blood's `lexicon` checks for naming, style and redundant public APIs.
+
+While working on the library, limit both to the `mcpb` package:
+
+```sh
+blood check mcpb
+blood test mcpb
+```
+
+These skip the executable and its tests, so run the workspace commands before finishing a change.
 
 ## Action release tags
 

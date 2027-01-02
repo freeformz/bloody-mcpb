@@ -236,6 +236,7 @@ test "clean checks the icon of an existing bundle" {
 test "unpack refuses link entries, signed bundles and damaged data" {
     provide { std.sys.MemFs } {
         let archive = zip.Archive.new()
+        archive.put("manifest.json", std.bytes.of_str(TEST_MANIFEST).view_of(), .Deflated)?
         archive.put_entry(zip.Entry {
             path: "link",
             method: .Stored,
@@ -245,7 +246,11 @@ test "unpack refuses link entries, signed bundles and damaged data" {
             version_made_by: (3 << 8) | 20,
             external_attrs: 0o120777 << 16,
         })?
-        assert refuses_unpack(archive.to_bytes().view_of())?
+        let link = archive.to_bytes()
+        assert refuses_unpack(link.view_of())?
+        assert refuses_inspect(link.view_of())
+        assert refuses_bundle(link.view_of(), "link or special file: link")
+        assert refuses_clean(link.view_of(), "link or special file")
 
         let signed = bundle_of([])?
         signed.append_copy(std.bytes.of_str("MCPB_SIG_V1xxxxMCPB_SIG_END"))
@@ -594,7 +599,8 @@ test "inspect and validate_bundle refuse entries that are unsafe anywhere" {
     ] {
         let data = bundle_of([path.clone()])?
         assert refuses_inspect(data.view_of())
-        assert refuses_bundle(data.view_of(), "")
+        assert refuses_bundle(data.view_of(), "bundle path")
+        assert refuses_clean(data.view_of(), "bundle path")
     }
     assert refuses_inspect(bundle_of(["a", "a/b"])?.view_of())
 }

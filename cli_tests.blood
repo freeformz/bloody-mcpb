@@ -39,11 +39,13 @@ test "help and version warn about the cryptography and exit 0" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         assert run(["--help"]) == 0
         let help = stdout()?
-        assert help.contains("WARNING: Blood cryptography is pre-alpha and unaudited; not for production.")
-        assert help.contains("Verification checks integrity only, not trust.")
+        std.r#test.assert_contains(
+            "help", help, "WARNING: Blood cryptography is pre-alpha and unaudited; not for production.",
+        )
+        std.r#test.assert_contains("help", help, "Verification checks integrity only, not trust.")
         for command in ["sign", "verify"] {
             assert run([command.clone(), "--help"]) == 0
-            assert stdout()?.contains("unaudited")
+            std.r#test.assert_contains("$command help", stdout()?, "unaudited")
         }
         assert run(["--version"]) == 0
         assert stdout()? == "bmcpb 0.1.1\n"
@@ -71,7 +73,7 @@ test "usage errors exit 2" {
         assert run(["init", "--type", "ruby"]) == 2
         assert run(["clean", "only-input.mcpb"]) == 2
         assert run(["sign", "a.mcpb", "b.mcpb"]) == 2
-        assert stderr()?.contains("--cert")
+        std.r#test.assert_contains("usage errors", stderr()?, "--cert")
     }
 }
 
@@ -97,8 +99,8 @@ test "pack, inspect and unpack a directory" {
         let _ = stdout()?
         assert run(["info", "/out.mcpb"]) == 0
         let report = stdout()?
-        assert report.contains("name: demo\n")
-        assert report.contains("signature: none\n")
+        std.r#test.assert_contains("info", report, "name: demo\n")
+        std.r#test.assert_contains("info", report, "signature: none\n")
         assert run(["unpack", "/out.mcpb", "/unpacked"]) == 0
         assert std.sys.Fs.exists("/unpacked/manifest.json")?
         assert run(["unpack", "/out.mcpb", "/unpacked"]) == 1
@@ -113,11 +115,11 @@ test "validate checks the icon of a directory and of a bundle, but not of a mani
         std.sys.write_text("/ext/manifest.json", named)?
         assert run(["validate", "/ext/manifest.json"]) == 0
         assert run(["validate", "/ext"]) == 1
-        assert stderr()?.contains("icon.png: not found")
+        std.r#test.assert_contains("missing icon", stderr()?, "icon.png: not found")
 
         std.sys.write_text("/ext/icon.png", "not a PNG")?
         assert run(["validate", "/ext"]) == 1
-        assert stderr()?.contains("not a PNG")
+        std.r#test.assert_contains("directory icon", stderr()?, "not a PNG")
 
         let png: Vec<u8> = [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n']
         std.sys.Fs.write("/ext/icon.png", png)?
@@ -132,7 +134,7 @@ test "validate checks the icon of a directory and of a bundle, but not of a mani
         std.sys.Fs.write_atomic("/bad-icon.mcpb", archive.to_bytes())?
         let _ = stderr()?
         assert run(["validate", "/bad-icon.mcpb"]) == 1
-        assert stderr()?.contains("not a PNG")
+        std.r#test.assert_contains("bundle icon", stderr()?, "not a PNG")
     }
 }
 
@@ -152,15 +154,15 @@ test "signed bundles are never re-signed or cleaned, and unsign restores the ori
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         fixture()?
         assert run(["sign", "/signed.mcpb", "/twice.mcpb", "--cert", "/cert.pem", "--key", "/key.pem"]) == 1
-        assert stderr()?.contains("already signed")
+        std.r#test.assert_contains("sign a signed bundle", stderr()?, "already signed")
         assert run(["clean", "/signed.mcpb", "/cleaned.mcpb"]) == 1
-        assert stderr()?.contains("bmcpb unsign")
+        std.r#test.assert_contains("clean a signed bundle", stderr()?, "bmcpb unsign")
         assert !std.sys.Fs.exists("/twice.mcpb")?
         assert !std.sys.Fs.exists("/cleaned.mcpb")?
         assert run(["info", "/signed.mcpb"]) == 0
-        assert stdout()?.contains("signature: present, not checked")
+        std.r#test.assert_contains("info", stdout()?, "signature: present, not checked")
         assert run(["unsign", "/signed.mcpb", "/plain.mcpb"]) == 0
-        assert stderr()?.contains("WARNING")
+        std.r#test.assert_contains("unsign", stderr()?, "WARNING")
         assert std.sys.Fs.read("/plain.mcpb")? == std.sys.Fs.read("/demo.mcpb")?
         assert run(["unsign", "/plain.mcpb", "/again.mcpb"]) == 1
         assert !std.sys.Fs.exists("/again.mcpb")?
@@ -171,7 +173,7 @@ test "verify fails on a bundle without a signature" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         fixture()?
         assert run(["verify", "/demo.mcpb"]) == 1
-        assert stderr()?.contains("WARNING")
+        std.r#test.assert_contains("verify", stderr()?, "WARNING")
         assert stdout()? == ""
     }
 }

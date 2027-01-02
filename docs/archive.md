@@ -71,7 +71,9 @@ stored when that is not smaller.
   superscript `¹²³` forms, in any case and with any extension) are refused by `pack`, `unpack` and `clean`.
   `inspect` and `validate_bundle` allow nonportable names but still reject drive letters and unsafe paths.
   Entry names always use `/`; filesystem paths use the host's separators.
-- Link and special-file entries, and paths used as both a file and a directory, are refused.
+- Link and special-file entries, and paths used as both a file and a directory, are refused. `unpack` and `clean`
+  also enable Blood's ZIP path and symlink checks. If the ZIP reader rejects an entry first, the error may not
+  include its name.
 - All of this is checked before `unpack` writes anything. Files are created exclusively, and the destination is
   removed again if extraction fails, for example on a checksum mismatch.
 - `pack` refuses symbolic links, special files and non-UTF-8 names that are not excluded. The reference tool

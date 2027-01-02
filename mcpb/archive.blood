@@ -201,7 +201,12 @@ priv fn read_bundle(data: [u8], names: Names) -> Bundle fails { Error } {
     if unsigned_size(data)? != data.len {
         fail Error { message: "the bundle is signed: remove the signature block first" }
     }
-    let archive = try { zip.Archive.from_bytes_with(data, reader_options())? } catch {
+    // The ZIP guard rejects drive prefixes even in nested names like `lib/C:`. Read-only inspection allows
+    // these nonportable names but still checks every path and entry type below.
+    let options = zip.Options { validate_paths: names is .Portable, ..reader_options() }
+    let archive = try { zip.Archive.from_bytes_with(data, options)? } catch {
+        zip.Error.InvalidName { .. } => fail Error { message: "unsafe or invalid bundle path" },
+        zip.Error.Unsupported { feature: .Symlink } => fail Error { message: "bundle entry is a link or special file" },
         e => fail Error { message: "invalid bundle: ${e}" },
     }
     let members: Vec<Member> = []
