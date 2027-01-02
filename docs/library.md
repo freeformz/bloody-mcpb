@@ -1,7 +1,7 @@
 # Using `mcpb` from Blood
 
 The library is a separate package in `mcpb/`. The executable is a consumer, not a dependency.
-Use Blood 0.0.28. Add the following fields to your `Package` in `package.blood`, merging with
+Use Blood 0.0.30. Add the following fields to your `Package` in `package.blood`, merging with
 any existing dependencies. Pin a reviewed Git commit in place of `COMMIT` (full 40-character SHA):
 
 ```blood
