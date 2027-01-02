@@ -56,7 +56,7 @@ jobs:
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/bundles
-      - uses: freeformz/bloody-mcpb@0b7d0b2a78a969ca50170d32b80746ea47b34e27
+      - uses: freeformz/bloody-mcpb@ac4350e7115a414b52c759f8bd55f06d3d66700d
       - name: Validate the bundles and write SHA256SUMS
         id: verify
         env:

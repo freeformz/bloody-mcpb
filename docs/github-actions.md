@@ -22,29 +22,29 @@ For example, to follow the latest 0.1 patch in a setup step:
 ```
 
 For the publisher, a fixed release looks like
-`uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@action-v0.1.1` in the calling job.
+`uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@action-v0.1.2` in the calling job.
 
 Use SHA refs in release jobs, especially the publisher, which gets `contents: write`. Someone with write access to
 this repository can change a tag. To find the commit behind one (keep the `^{}`; without it you get the tag object):
 
 ```sh
-git ls-remote https://github.com/freeformz/bloody-mcpb 'refs/tags/action-v0.1.1^{}'
+git ls-remote https://github.com/freeformz/bloody-mcpb 'refs/tags/action-v0.1.2^{}'
 ```
 
-`action-v*` tags are separate from CLI `v*` tags, which don't say what the action installs: the action at `@v0.1.1`
-installs `bmcpb` 0.1.0. A clone holding an older minor tag may reject `git fetch --tags`.
+`action-v*` tags are separate from CLI `v*` tags, which don't say what the action installs: the action at `@v0.1.2`
+installs `bmcpb` 0.1.1. A clone holding an older minor tag may reject `git fetch --tags`.
 
 ## Use an existing generator (Paperless-ngx)
 
 Add this step to the **build** job after checkout and tool setup, before running your packaging script:
 
 ```yaml
-- uses: freeformz/bloody-mcpb@0b7d0b2a78a969ca50170d32b80746ea47b34e27
+- uses: freeformz/bloody-mcpb@ac4350e7115a414b52c759f8bd55f06d3d66700d
 ```
 
 The next step can call `bmcpb` on `PATH` or use the absolute executable path in `$MCPB`. There is no need for a Node.js
 step solely for MCPB, a compiler or a write token. The action downloads the raw executable from
-[the v0.1.1 release](https://github.com/freeformz/bloody-mcpb/releases/tag/v0.1.1). It compares the SHA-256 against
+[the v0.1.2 release](https://github.com/freeformz/bloody-mcpb/releases/tag/v0.1.2). It compares the SHA-256 against
 the digest stored in the action **before** running the binary. A missing asset, checksum mismatch or unexpected
 version fails the step. There is no fallback to building from source.
 
@@ -78,7 +78,7 @@ jobs:
         with:
           persist-credentials: false
       - run: mkdir -p dist
-      - uses: freeformz/bloody-mcpb@0b7d0b2a78a969ca50170d32b80746ea47b34e27
+      - uses: freeformz/bloody-mcpb@ac4350e7115a414b52c759f8bd55f06d3d66700d
         with:
           bundle-dir: extension
           output: dist/weather.mcpb
@@ -91,7 +91,7 @@ jobs:
     needs: bundle
     permissions:
       contents: write
-    uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@3083c38b058c95e20d4ad72425589ca492fb6f43
+    uses: freeformz/bloody-mcpb/.github/workflows/publish-mcpb.yml@87f07318b1971021b98dc022fab5a548444a15f5
     with:
       artifact: bundles
       publish: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
